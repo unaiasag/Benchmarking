@@ -1,3 +1,4 @@
+import math
 import os
 import pickle
 from collections import Counter, deque
@@ -298,66 +299,64 @@ class BiRBTest(ABC):
 
     def _randomStabilizerState(self, pauli):
         """
-        Generates a quantum circuit that prepares a random stabilizer state 
-        corresponding to the given Pauli operator.
+        Generates a quantum circuit that prepares a state sampled uniformly at
+        random from the tensor-product stabilizer states stabilized by the
+        given signed Pauli operator P, i.e. P|psi> = |psi> (QuSquare, PCRB
+        protocol step 2.a.i; BiRB).
+
+        A tensor-product stabilizer state is a product of single-qubit
+        eigenstates of X, Y or Z. It is stabilized by P = s * P_{n-1} ... P_0
+        (s = +1 or -1) if and only if:
+            - on every qubit where P_q != I, the state is an eigenstate of P_q
+              with eigenvalue l_q = +1 or -1, and s * prod_q l_q = +1;
+            - on every qubit where P_q = I, the state is any of the 6
+              single-qubit stabilizer states.
+        Uniform sampling: the eigenvalues of all the non-identity qubits but
+        one are chosen uniformly and the last one is fixed by the parity
+        condition (2^(w-1) equally likely assignments for w non-identity
+        qubits); every identity qubit gets a uniformly random single-qubit
+        stabilizer state (random Pauli in {X, Y, Z} and random eigenvalue).
 
         Args:
-            pauli (Pauli): The Pauli operator for which a stabilizer state should be generated.
+            pauli (Pauli): Signed Pauli operator (sign +1 or -1), different
+                from the identity.
 
         Returns:
-            QuantumCircuit: A quantum circuit that prepares a stabilizer state of the specified Pauli operator.
+            QuantumCircuit: A circuit that prepares the sampled state from |0...0>.
         """
 
         qubits = pauli.num_qubits
 
-        pauli_str = str(pauli)
+        label = pauli.to_label()
+        if label.startswith('-i') or label.startswith('i'):
+            raise ValueError(f"The Pauli operator must have sign +1 or -1, got {label}")
+        sign = -1 if label.startswith('-') else 1
+        label = label.lstrip('-')
 
-        # We do not count identity operators or negative signs.
-        effective_gates = 0
-        for p in pauli_str:
-            if(p != 'I' and p != '-'): effective_gates += 1 
+        # Qiskit labels are little-endian: label[0] acts on the last qubit.
+        paulis_per_qubit = [label[qubits - 1 - q] for q in range(qubits)]
+        non_identity = [q for q in range(qubits) if paulis_per_qubit[q] != 'I']
 
+        # Eigenvalues of the non-identity qubits with sign * prod = +1
+        eigenvalues = {q: random.choice([1, -1]) for q in non_identity}
+        if sign * math.prod(eigenvalues.values()) != 1:
+            eigenvalues[non_identity[-1]] *= -1
 
-        # Number of positive and negative eigenvalues to use, depending on the sign of
-        # the Pauli operator.
-        if(pauli_str[0] == '-'): 
-            if(effective_gates == 1): num_negative = 1
-            else: num_negative = random.choices(range(1, effective_gates, 2))[0]
-
-        else: num_negative = random.choices(range(0, effective_gates, 2))[0]
-        num_positive = effective_gates - num_negative
-            
         qc = QuantumCircuit(qubits)
 
-        # Remove the sign and reverse the order for implementation.
-        if(pauli_str[0] in '+-'): pauli_str = pauli_str[0:]
-        pauli_str = reversed(pauli_str)
-            
-        for i, p in enumerate(pauli_str):
-
-            if(p == 'I'): continue
-
-            # Choose whether the target eigenvalue is +1 or -1.
-            selected_eigenvalue = random.choices([1,-1])[0]
-            if(selected_eigenvalue == 1):
-                if(num_positive > 0):
-                    num_positive -= 1
-                else:
-                    selected_eigenvalue = -1
+        for q in range(qubits):
+            if q in eigenvalues:
+                p, eigenvalue = paulis_per_qubit[q], eigenvalues[q]
             else:
-                if(num_negative > 0):
-                    num_negative -= 1
-                else:
-                    selected_eigenvalue = 1
+                # Identity: any of the 6 single-qubit stabilizer states
+                p, eigenvalue = random.choice('XYZ'), random.choice([1, -1])
 
-
-            # Select the circuit that prepares the eigenvector of p
-            # corresponding to the selected_eigenvalue.
-            s = self._getEigenVectorGates(p , selected_eigenvalue)
-            for g in s:
-                if(g == 'S'): qc.s(i)
-                if(g == 'H'): qc.h(i)
-                if(g == 'X'): qc.x(i)
+            # Gates (applied left to right) preparing the eigenstate of p with
+            # the selected eigenvalue from |0>.
+            for g in self._getEigenVectorGates(p, eigenvalue):
+                if(g == 'S'): qc.s(q)
+                if(g == 'H'): qc.h(q)
+                if(g == 'X'): qc.x(q)
 
         qc.barrier()
 
