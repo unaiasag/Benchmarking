@@ -27,13 +27,21 @@ class BiRBTestCP(BiRBTest):
     of the native circuit is in general not a Clifford operation, the layers
     are instead taken from the abstract Clifford circuit
     (`Clifford.to_circuit()`) with an *adapted percent* mu~. mu~ is found by a
-    binary search so that the executed layers contain, on average, the same
-    number of two-qubit gates as a mu-fraction of the native circuit.
+    binary search so that a single layer (a mu~-portion of the abstract circuit,
+    transpiled on its own) contains, on average, the same number of two-qubit
+    gates as a single mu-portion of the native circuit.
 
     Both quantities are computed on the same physical qubits and with the same
     pass manager used for the executed circuits (fixed layout and coupling map
     restricted to the selected qubits), so that the routing overhead is
-    included consistently on both sides.
+    included consistently on both sides. Comparing single layers makes mu~
+    independent of the depths chosen for the experiment.
+
+    The benchmark circuits themselves are transpiled as a whole, with barriers
+    between layers (no gate optimization across layers, but routing is shared
+    by all layers). Hence the two-qubit gates per layer of the executed
+    circuits can differ from the single-layer value and depend on the depth;
+    they are measured on the stored circuits and saved per depth.
 
     Args:
         Same as BiRBTest, except for `percent`, which specifies the percentage
@@ -59,10 +67,9 @@ class BiRBTestCP(BiRBTest):
         # metric (mu-fraction of the native circuit).
         self.reference_tries = 1000
 
-        # Number of benchmark circuits (spread over all depths) used to
-        # estimate the metric of the executed layers at each step of the
-        # binary search.
-        self.calibration_circuits = 200
+        # Number of random single layers used to estimate the candidate metric
+        # at each step of the binary search.
+        self.calibration_layers = 1000
 
         self.adapted_percent = -1
         self.depth_2q_gate = -1
@@ -91,12 +98,11 @@ class BiRBTestCP(BiRBTest):
     def _findPercent(self, type, tolerance):
 
         """
-            Determine the adapted percentage such that the executed layers
-            (portions of `Clifford.to_circuit()` transpiled together with the
-            rest of the benchmark circuit) have similar two-qubit gate metrics
-            to a `self.percent` portion of the native circuit of a Clifford
-            unitary. Both metrics are computed on `self.subset` with the
-            experiment pass manager.
+            Determine the adapted percentage such that a single layer (a
+            portion of `Clifford.to_circuit()` transpiled on its own) has
+            similar two-qubit gate metrics to a single `self.percent` portion
+            of the native circuit of a Clifford unitary. Both metrics are
+            computed on `self.subset` with the experiment pass manager.
 
             Args:
                 type (str): Specifies the metric used for comparison. Accepted values are:
@@ -108,8 +114,8 @@ class BiRBTestCP(BiRBTest):
                 mid_percent (float): the adapted percent.
                 metrics_reference (dict): metrics per layer of the
                     mu-fraction of the native circuit (the goal).
-                metrics_executed (dict): metrics per layer of the executed
-                    layers at the adapted percent (search estimate).
+                metrics_layer (dict): metrics of a single layer at the
+                    adapted percent (search estimate).
         """
 
         low_percent, mid_percent, up_percent = 0, 0.5, 1
@@ -118,9 +124,9 @@ class BiRBTestCP(BiRBTest):
         # native circuit (transpile the unitary, then take the percent)
         metrics_reference = {"Gate depth": 0.0, "Gate quantity": 0.0}
 
-        # Two-qubit gate depth and number per layer of the executed layers
-        # (take the percent of the abstract circuit, then transpile)
-        metrics_executed = {"Gate depth": 0.0, "Gate quantity": 0.0}
+        # Two-qubit gate depth and number of a single layer (take the percent
+        # of the abstract circuit, then transpile it on its own)
+        metrics_layer = {"Gate depth": 0.0, "Gate quantity": 0.0}
 
         if(type == "depth"):
             metric_name = "Gate depth"
@@ -138,7 +144,7 @@ class BiRBTestCP(BiRBTest):
 
         # Binary search
         while(abs(metrics_reference[metric_name] -
-            metrics_executed[metric_name]) >= tolerance):
+            metrics_layer[metric_name]) >= tolerance):
 
             mid_percent = (low_percent + up_percent)/2
 
@@ -150,9 +156,9 @@ class BiRBTestCP(BiRBTest):
             ))
 
             (
-                metrics_executed["Gate depth"],
-                metrics_executed["Gate quantity"]
-            ) = self._getDepthCircuit("executed", self.calibration_circuits, mid_percent)
+                metrics_layer["Gate depth"],
+                metrics_layer["Gate quantity"]
+            ) = self._getDepthCircuit("layer", self.calibration_layers, mid_percent)
 
 
             table = Table(title="📈 Metric results (per layer)", border_style="green")
@@ -162,22 +168,22 @@ class BiRBTestCP(BiRBTest):
 
             table.add_row("▶ "+metric_name,
                           str(metrics_reference[metric_name]),
-                          str(metrics_executed[metric_name]))
+                          str(metrics_layer[metric_name]))
 
             table.add_row("Difference", str(tolerance),
                           str(abs(metrics_reference[metric_name] -
-                          metrics_executed[metric_name])))
+                          metrics_layer[metric_name])))
 
             if(metric_name == "Gate depth"): other_metric = "Gate quantity"
             else: other_metric = "Gate depth"
             table.add_row(other_metric,
                           str(metrics_reference[other_metric]),
-                          str(metrics_executed[other_metric]))
+                          str(metrics_layer[other_metric]))
 
             console.print(table)
 
 
-            if(metrics_executed[metric_name] <
+            if(metrics_layer[metric_name] <
                    metrics_reference[metric_name]):
 
                 low_percent = mid_percent
@@ -185,7 +191,7 @@ class BiRBTestCP(BiRBTest):
 
                 up_percent = mid_percent
 
-        return mid_percent, metrics_reference, metrics_executed
+        return mid_percent, metrics_reference, metrics_layer
 
     def _getDepthCircuit(self, method, num_tries, percent):
         """
@@ -200,11 +206,10 @@ class BiRBTestCP(BiRBTest):
                           Clifford unitary, transpile it, and extract a
                           `percent` portion of the resulting native circuit.
                           One portion is one layer.
-                        - "executed": build benchmark circuits exactly as they
-                          are executed (state preparation, layers made of a
-                          `percent` portion of `Clifford.to_circuit()`,
-                          measurement), spread over all `self.depths`,
-                          transpile them and divide the metrics by the depth.
+                        - "layer": build single layers as in the benchmark
+                          (a `percent` portion of `Clifford.to_circuit()`,
+                          starting at a random position) and transpile each
+                          one on its own.
 
                 num_tries (int): Number of random circuits used to estimate the metrics.
 
@@ -234,27 +239,19 @@ class BiRBTestCP(BiRBTest):
             mean_depth = statistics.mean(depth_2q_gates(c) for c in portions)
             mean_gates = statistics.mean(count_2q_gates(c) for c in portions)
 
-        elif(method == "executed"):
+        elif(method == "layer"):
             # The layers are generated with the candidate percent
             previous_percent = self.adapted_percent
             self.adapted_percent = percent
             try:
-                circuit_depths = [self.depths[i % len(self.depths)]
-                                  for i in range(num_tries)]
-                circuits = [self._generateCircuit(depth)[3]
-                            for depth in circuit_depths]
+                layers = [self._generateRandomLayer()[1] for _ in range(num_tries)]
             finally:
                 self.adapted_percent = previous_percent
 
-            transpiled = pm.run(circuits)
+            transpiled = pm.run(layers)
 
-            # The state preparation and the measurement basis change only
-            # contain single-qubit gates, so dividing by the depth gives the
-            # metrics per layer.
-            mean_depth = statistics.mean(depth_2q_gates(c) / d
-                                         for c, d in zip(transpiled, circuit_depths))
-            mean_gates = statistics.mean(count_2q_gates(c) / d
-                                         for c, d in zip(transpiled, circuit_depths))
+            mean_depth = statistics.mean(depth_2q_gates(c) for c in transpiled)
+            mean_gates = statistics.mean(count_2q_gates(c) for c in transpiled)
 
         else:
             raise Exception(f"Method {method} not valid")
@@ -395,7 +392,9 @@ class BiRBTestCP(BiRBTest):
                 "2q_count_per_layer": metrics_reference["Gate quantity"],
                 "2q_depth_per_layer": metrics_reference["Gate depth"],
             },
-            # Estimate of the binary search at the adapted percent
+            # Estimate of the binary search at the adapted percent: a single
+            # layer transpiled on its own (it may differ from the measured
+            # values because routing is shared by the layers of a circuit)
             "search_estimate_2q_per_layer": None if metrics_search is None else {
                 "2q_count_per_layer": metrics_search["Gate quantity"],
                 "2q_depth_per_layer": metrics_search["Gate depth"],
