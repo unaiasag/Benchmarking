@@ -281,7 +281,11 @@ def runExperiment(user, sim_type, execution_mode, circuits_folder, output_folder
 
     # Real percent applied for each percent
     adapted_percent_per_percent = []
-    
+
+    # Two-qubit gate metrics per layer measured on the executed circuits,
+    # per depth, for each percent (None for circuits prepared with older code)
+    measured_2q_per_depth_per_percent = []
+
     for percent in percents:
 
         console = Console()
@@ -311,6 +315,7 @@ def runExperiment(user, sim_type, execution_mode, circuits_folder, output_folder
         depth_2q_gates_per_percent.append(t.get2qDepth())
         quantity_2q_gates_per_percent.append(t.get2qQuantity())
         adapted_percent_per_percent.append(t.getAdaptedPercent())
+        measured_2q_per_depth_per_percent.append(t.getMeasured2qPerDepth())
 
         (
             A_fit,
@@ -357,7 +362,8 @@ def runExperiment(user, sim_type, execution_mode, circuits_folder, output_folder
              depth_2q_gates_per_percent,
              quantity_2q_gates_per_percent,
              adapted_percent_per_percent,
-             filepath_results)
+             filepath_results,
+             measured_2q_per_depth_per_percent)
     
     qubit_properties = t.backend.properties()
     qubit_properties_list = []
@@ -586,7 +592,8 @@ def saveData(results_per_percent,
              depth_2q_gates_per_percent,
              quantity_2q_gates_per_percent,
              adapted_percent_per_percent,
-             file_name):
+             file_name,
+             measured_2q_per_depth_per_percent=None):
     """
     Save the data of an experiment in a json file
 
@@ -609,6 +616,10 @@ def saveData(results_per_percent,
 
         adapted_percent_per_percent (list[float]): Real percent applied for each percent
 
+        measured_2q_per_depth_per_percent (list[dict | None]): For each
+            percent, two-qubit gate count and depth per layer measured on the
+            executed circuits, keyed by depth (None if not available)
+
     """
 
     # We just need to store percent, results, and valid_depths
@@ -622,6 +633,7 @@ def saveData(results_per_percent,
         "depth_2q_gates_per_percent": depth_2q_gates_per_percent,
         "quantity_2q_gates_per_percent": quantity_2q_gates_per_percent,
         "adapted_percent_per_percent": adapted_percent_per_percent,
+        "measured_2q_per_depth_per_percent": measured_2q_per_depth_per_percent,
         "results_saved": results_to_save,
     }
 

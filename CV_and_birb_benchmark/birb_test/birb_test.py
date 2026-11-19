@@ -83,6 +83,18 @@ def initial_layout_for_subset(circuit, subset):
         raise ValueError("Subset size must equal number of logical qubits in the circuit.")
     return Layout({circuit.qubits[i]: subset[i] for i in range(len(subset))})
 
+def _is_2q_gate(instruction):
+    """True for gates acting on two or more qubits (barriers excluded)."""
+    return instruction.operation.name != "barrier" and len(instruction.qubits) >= 2
+
+def count_2q_gates(circuit):
+    """Number of two-qubit gates in a circuit (barriers are not counted)."""
+    return sum(1 for instruction in circuit.data if _is_2q_gate(instruction))
+
+def depth_2q_gates(circuit):
+    """Depth of the circuit counting only two-qubit gates (barriers are not counted)."""
+    return circuit.depth(_is_2q_gate)
+
 def _backend_to_coupling_map(backend) -> CouplingMap:
     """
     Best-effort extraction of a CouplingMap from a Qiskit backend.
@@ -180,7 +192,11 @@ class BiRBTest(ABC):
         self.backend_name = backend_name
         self.sim_type = sim_type
         self.execution_mode = execution_mode
-        
+
+        # Physical qubits on which every circuit of the experiment is
+        # transpiled and executed. Selected once (see prepareCircuits).
+        self.subset = None
+
         service = QiskitRuntimeService(name=account_name)
 
         if(self.sim_type == "aer"):
@@ -658,17 +674,50 @@ class BiRBTest(ABC):
         most_common_subset, _ = counter.most_common(1)[0]
         return list(most_common_subset)  # sorted physical indices
 
-    def _selectTranspileLayout(self):
+    def _buildPassManager(self, subset):
+        """
+        Pass manager used for every circuit of the experiment: optimization
+        level 3, virtual qubit i fixed to physical qubit subset[i], and routing
+        restricted to the couplings inside `subset`.
+
+        Any metric that describes the executed circuits (e.g. the number of
+        two-qubit gates per layer) must be computed with this same pass manager,
+        otherwise it does not reflect the routing overhead of the fixed layout.
+
+        Args:
+            subset (list[int]): Physical qubits, one per virtual qubit.
+
+        Returns:
+            StagedPassManager: The configured pass manager.
+        """
+        cm_restricted = restricted_coupling_map(self.backend, subset)
+        pm = generate_preset_pass_manager(optimization_level=3,
+                                          backend=self.backend,
+                                          initial_layout=list(subset),
+                                          coupling_map=cm_restricted)
+        pm.post_optimization = PassManager([
+                                OptimizeSwapBeforeMeasure(),
+                                RemoveBarriers(),                 # harmless clean-up
+                                BarrierBeforeFinalMeasurements(), # preserves measurement structure
+                                ])
+        return pm
+
+    def _selectTranspileLayout(self, circuits=None):
         """
         Selects the most repeated *connected* layout set in the transpilation of various circuits.
         If none are found, returns any connected set of physical qubits of size n_qubits.
+
+        Args:
+            circuits (list[QuantumCircuit] | None): Circuits used to select the
+                layout. If None, 100 benchmark circuits per depth are generated.
         """
         # Generate and transpile the circuits
-        circuits = []
-        for depth in self.depths:
-            for _ in range(100):
-                _, _, _, circuit, _ = self._generateCircuit(depth)
-                circuits.append(circuit)
+        if circuits is None:
+            circuits = []
+            for depth in self.depths:
+                for _ in range(100):
+                    _, _, _, circuit, _ = self._generateCircuit(depth)
+                    circuits.append(circuit)
 
         if not circuits:
             raise ValueError("No circuits generated; cannot select a transpile layout.")
@@ -742,14 +791,24 @@ class BiRBTest(ABC):
         Creates, transpiles and saves all the circuits and paulis for all depths.
 
         Args:
-            file_prefix (str): File name prefix (e.g. '.../50percent'), to which 
-                               '_depth_X.pk' will be appended.
+            file_prefix (str): Folder where 'depth_X.pk' files are written.
+
+        Returns:
+            dict: Two-qubit gate metrics measured on the transpiled circuits
+                  that are saved (i.e. the circuits that will be executed),
+                  keyed by depth: {depth: {"2q_count_per_layer": float,
+                  "2q_depth_per_layer": float}}.
         """
 
-        subset = self._selectTranspileLayout()
-        #subset = self._selectTranspileSubset()
-        cm_restricted = restricted_coupling_map(self.backend, subset)
-        
+        # Reuse the layout if it was already selected (e.g. by a subclass that
+        # needs it before generating the circuits); otherwise select it now.
+        if self.subset is None:
+            self.subset = self._selectTranspileLayout()
+        subset = self.subset
+        pm3 = self._buildPassManager(subset)
+
+        measured_metrics = {}
+
         console = Console()
         console.print("")
 
@@ -786,20 +845,24 @@ class BiRBTest(ABC):
                     circuits.append(final_circuit)
                     final_paulis.append(final_pauli)
 
-                target = self.backend.target
-                layout = initial_layout_for_subset(circuits[0], subset)
-                pm3 = generate_preset_pass_manager(optimization_level=3, backend=self.backend, initial_layout=layout, coupling_map=cm_restricted)#, target=target)
-                pm3.post_optimization = PassManager([
-                                        OptimizeSwapBeforeMeasure(),
-                                        RemoveBarriers(),                 # harmless clean-up
-                                        BarrierBeforeFinalMeasurements(), # preserves measurement structure
-                                        ])
                 transpiled_circuits = pm3.run(circuits)
+
+                # The state preparation and the measurement basis change only
+                # contain single-qubit gates, so all two-qubit gates belong to
+                # the `depth` layers.
+                measured_metrics[depth] = {
+                    "2q_count_per_layer": statistics.mean(
+                        count_2q_gates(c) for c in transpiled_circuits) / depth,
+                    "2q_depth_per_layer": statistics.mean(
+                        depth_2q_gates(c) for c in transpiled_circuits) / depth,
+                }
 
                 with open(file_prefix + f"/depth_{depth}.pk", "wb") as f:
                     pickle.dump((initial_paulis, estabilizer_circuits, cliffords_lists, transpiled_circuits, final_paulis), f)
 
                 progress.update(overall_task, advance=1)
+
+        return measured_metrics
 
     def _prepare_single_depth(self, depth, file_prefix, layout):
         """
