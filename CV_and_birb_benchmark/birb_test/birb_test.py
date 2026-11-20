@@ -11,7 +11,7 @@ from abc import ABC, abstractmethod
 from qiskit import QuantumCircuit, transpile
 from qiskit.quantum_info import random_pauli, Statevector
 from qiskit.transpiler.preset_passmanagers import generate_preset_pass_manager
-from qiskit.transpiler import PassManager, CouplingMap, Layout, StagedPassManager
+from qiskit.transpiler import PassManager, CouplingMap, Layout, StagedPassManager, Target
 from qiskit.transpiler.passes import (
     #Optimize1qGatesDecomposition,
     Optimize1qGates,
@@ -26,7 +26,8 @@ from qiskit.transpiler.passes import (
     RemoveBarriers,
     # NOTE: we intentionally *do not* import RemoveDiagonalGatesBeforeMeasure
 )
-from qiskit.transpiler.passes import ApplyLayout
+from qiskit.transpiler.passes import ApplyLayout, VF2Layout
+from qiskit.transpiler.passes.layout.vf2_layout import VF2LayoutStopReason
 from qiskit_aer import AerSimulator 
 from qiskit_ibm_runtime import QiskitRuntimeService
 from qiskit_aer.noise import NoiseModel
@@ -78,6 +79,71 @@ def restricted_coupling_map(backend, subset):
              if u in subset and v in subset]
 
     return CouplingMap(edges)
+
+def restricted_target(target, subset):
+    """
+    Copy of `target` that keeps only the instructions acting inside `subset`,
+    with their error rates and durations. Used instead of passing a
+    restricted `coupling_map` together with the backend, which makes the
+    transpiler discard the error rates of the backend.
+
+    Args:
+        target (Target): Target of the backend.
+        subset (iterable[int]): Physical qubits that may be used.
+
+    Returns:
+        Target: Target with the same number of qubits, where the qubits outside
+        `subset` have no instructions and only the couplings inside `subset`
+        are available.
+    """
+    subset = {int(q) for q in subset}
+    new_target = Target(
+        description=target.description,
+        num_qubits=target.num_qubits,
+        dt=target.dt,
+        granularity=target.granularity,
+        min_length=target.min_length,
+        pulse_alignment=target.pulse_alignment,
+        acquire_alignment=target.acquire_alignment,
+        qubit_properties=target.qubit_properties,
+        concurrent_measurements=target.concurrent_measurements,
+    )
+    for name in target.operation_names:
+        operation = target.operation_from_name(name)
+        properties = target[name]
+        if None in properties:
+            # Global instruction (e.g. control flow): available everywhere
+            new_target.add_instruction(operation, name=name)
+            continue
+        kept = {qargs: props for qargs, props in properties.items()
+                if set(qargs) <= subset}
+        if kept:
+            new_target.add_instruction(operation, kept, name=name)
+    return new_target
+
+def log_success_probability(circuit, target):
+    """
+    Logarithm of the estimated success probability of a transpiled circuit:
+    sum of log(1 - error) over its instructions, with the error rates of
+    `target` (the same kind of score that Qiskit's VF2Layout/VF2PostLayout
+    use to rank layouts, here evaluated on the native routed circuit).
+    Readout errors are included through the measurements.
+
+    Returns -inf if the circuit uses an instruction with error >= 1.
+    """
+    total = 0.0
+    for instruction in circuit.data:
+        name = instruction.operation.name
+        if name == "barrier" or name not in target.operation_names:
+            continue
+        qargs = tuple(circuit.find_bit(q).index for q in instruction.qubits)
+        properties = target[name].get(qargs)
+        if properties is None or properties.error is None:
+            continue
+        if properties.error >= 1:
+            return -math.inf
+        total += math.log1p(-properties.error)
+    return total
 
 def initial_layout_for_subset(circuit, subset):
     if len(circuit.qubits) != len(subset):
@@ -197,6 +263,10 @@ class BiRBTest(ABC):
         # Physical qubits on which every circuit of the experiment is
         # transpiled and executed. Selected once (see prepareCircuits).
         self.subset = None
+        # Details of the layout selection (candidates and scores)
+        self.layout_selection = None
+        # Circuits used to score each candidate layout
+        self.layout_scoring_circuits = 10
 
         service = QiskitRuntimeService(name=account_name)
 
@@ -677,7 +747,8 @@ class BiRBTest(ABC):
         """
         Pass manager used for every circuit of the experiment: optimization
         level 3, virtual qubit i fixed to physical qubit subset[i], and routing
-        restricted to the couplings inside `subset`.
+        restricted to the couplings inside `subset`. The Target keeps the
+        error rates of the backend for the qubits and couplings of `subset`.
 
         Any metric that describes the executed circuits (e.g. the number of
         two-qubit gates per layer) must be computed with this same pass manager,
@@ -689,11 +760,11 @@ class BiRBTest(ABC):
         Returns:
             StagedPassManager: The configured pass manager.
         """
-        cm_restricted = restricted_coupling_map(self.backend, subset)
+        # Restricted Target (keeps the error rates of the backend). Passing a
+        # restricted coupling_map together with the backend would discard them.
         pm = generate_preset_pass_manager(optimization_level=3,
-                                          backend=self.backend,
-                                          initial_layout=list(subset),
-                                          coupling_map=cm_restricted)
+                                          target=restricted_target(self.backend.target, subset),
+                                          initial_layout=list(subset))
         pm.post_optimization = PassManager([
                                 OptimizeSwapBeforeMeasure(),
                                 RemoveBarriers(),                 # harmless clean-up
@@ -703,12 +774,33 @@ class BiRBTest(ABC):
 
     def _selectTranspileLayout(self, circuits=None):
         """
-        Selects the most repeated *connected* layout set in the transpilation of various circuits.
-        If none are found, returns any connected set of physical qubits of size n_qubits.
+        Selects the physical qubits of the experiment as the transpiler would,
+        without manual thresholds:
+
+        1. Candidates: the circuits are transpiled with the full backend
+           (optimization level 3, no fixed layout, i.e. what a user that only
+           wants the circuit to run as well as possible would get; this
+           includes Qiskit's noise-aware VF2PostLayout). Each circuit gives the
+           set of physical qubits that hold its virtual qubits; the connected
+           sets are the candidates.
+        2. Choice: each candidate is scored with the estimated success
+           probability (product of 1 - error, see `log_success_probability`)
+           of the same `layout_scoring_circuits` circuits routed on it with
+           the experiment pass manager, and the best one is kept. Candidates
+           that use an instruction with error 1 get probability 0.
+        3. If there is no connected candidate, or all of them have probability
+           0, VF2Layout searches the whole chip for the best placement of the
+           workload routed on a compact connected set (`_vf2SearchLayout`).
+           If nothing usable is found an error is raised.
+
+        The details of the selection are stored in `self.layout_selection`.
 
         Args:
             circuits (list[QuantumCircuit] | None): Circuits used to select the
                 layout. If None, 100 benchmark circuits per depth are generated.
+
+        Returns:
+            list[int]: The selected physical qubits.
         """
         # Generate and transpile the circuits
         if circuits is None:
@@ -721,8 +813,7 @@ class BiRBTest(ABC):
         if not circuits:
             raise ValueError("No circuits generated; cannot select a transpile layout.")
 
-        n_qubits = circuits[0].num_qubits  # assumes all generated circuits have same width
-
+        # 1. Candidates from the free transpilation
         pm3 = generate_preset_pass_manager(optimization_level=3, backend=self.backend)
         pm3.post_optimization = PassManager([
             OptimizeSwapBeforeMeasure(),
@@ -731,22 +822,112 @@ class BiRBTest(ABC):
         ])
         transpiled_circuits = pm3.run(circuits)
 
-        # Count layout repetitions (only counting connected subsets)
         counter = Counter()
         for circuit in transpiled_circuits:
-            layout = tuple(circuit.layout.final_index_layout())
-            layout_set = frozenset(layout)
+            layout_set = frozenset(circuit.layout.final_index_layout())
             if is_connected_subset(self.backend, layout_set):
                 counter[layout_set] += 1
 
-        # If we found at least one connected layout-set, return the most frequent.
-        if counter:
-            most_repeated_set, _ = counter.most_common(1)[0]
-            return list(most_repeated_set)
+        # 2. Score every candidate on the same workload (with measurements,
+        # so that readout errors are included)
+        scoring_circuits = []
+        for circuit in circuits[:getattr(self, "layout_scoring_circuits", 10)]:
+            if not any(i.operation.name == "measure" for i in circuit.data):
+                circuit = circuit.copy()
+                circuit.measure_all()
+            scoring_circuits.append(circuit)
 
-        # Otherwise: fallback to ANY connected subset of size n_qubits from hardware
-        cm = _backend_to_coupling_map(self.backend)
-        return _find_any_connected_subset(cm, n_qubits)
+        candidates = []
+        for layout_set, frequency in counter.items():
+            subset = sorted(int(q) for q in layout_set)
+            candidates.append({
+                "layout": subset,
+                "frequency": frequency,
+                "log_success_probability": self._scoreLayout(subset, scoring_circuits),
+            })
+        candidates.sort(key=lambda c: c["log_success_probability"], reverse=True)
+
+        self.layout_selection = {
+            "num_selection_circuits": len(circuits),
+            "num_scoring_circuits": len(scoring_circuits),
+            "num_connected_candidates": len(candidates),
+            "candidates": candidates,
+        }
+
+        if candidates and candidates[0]["log_success_probability"] > -math.inf:
+            best = candidates[0]
+            self.layout_selection.update({
+                "method": "best_candidate",
+                "layout": best["layout"],
+                "log_success_probability": best["log_success_probability"],
+            })
+            return best["layout"]
+
+        # 3. No usable candidate: search the whole chip
+        return self._vf2SearchLayout(scoring_circuits)
+
+    def _scoreLayout(self, subset, circuits):
+        """
+        Mean log estimated success probability of `circuits` routed on
+        `subset` with the experiment pass manager (-inf if any of them uses an
+        instruction with error 1).
+        """
+        routed = self._buildPassManager(subset).run(circuits)
+        scores = [log_success_probability(c, self.backend.target) for c in routed]
+        return -math.inf if -math.inf in scores else statistics.mean(scores)
+
+    def _vf2SearchLayout(self, scoring_circuits):
+        """
+        Fallback of `_selectTranspileLayout` when no connected candidate is
+        usable. The workload is routed on a compact connected set of qubits
+        (only its shape matters), and Qiskit's VF2Layout looks for the
+        placement of that interaction graph, weighted by the number of
+        operations on every qubit and coupling, with the lowest estimated
+        error on the whole chip.
+
+        Raises:
+            RuntimeError: If no placement without instructions of error 1 is found.
+        """
+        target = self.backend.target
+        seed = _find_any_connected_subset(_backend_to_coupling_map(self.backend), self.qubits)
+        routed = self._buildPassManager(seed).run(scoring_circuits)
+
+        # Workload on the virtual qubits: one gate per operation of the routed
+        # circuits, so that VF2Layout weights qubits and couplings by usage
+        index = {physical: virtual for virtual, physical in enumerate(seed)}
+        workload = QuantumCircuit(self.qubits)
+        for circuit in routed:
+            for instruction in circuit.data:
+                if instruction.operation.name in ("barrier", "delay"):
+                    continue
+                qubits = [index[circuit.find_bit(q).index] for q in instruction.qubits]
+                if len(qubits) == 1:
+                    workload.x(qubits[0])
+                elif len(qubits) == 2:
+                    workload.cx(qubits[0], qubits[1])
+
+        vf2 = VF2Layout(target=target, strict_direction=False, seed=1234,
+                        call_limit=int(3e7), max_trials=250000)
+        pm = PassManager([vf2])
+        pm.run(workload)
+        if pm.property_set["VF2Layout_stop_reason"] != VF2LayoutStopReason.SOLUTION_FOUND:
+            raise RuntimeError("VF2Layout did not find a placement for the layout selection workload.")
+        layout = pm.property_set["layout"]
+        subset = [int(layout[workload.qubits[i]]) for i in range(self.qubits)]
+
+        score = self._scoreLayout(subset, scoring_circuits)
+        if score == -math.inf:
+            raise RuntimeError(
+                f"The best placement found ({subset}) uses an instruction with error 1: "
+                "no usable set of qubits was found.")
+
+        self.layout_selection.update({
+            "method": "vf2_search",
+            "vf2_seed_shape": [int(q) for q in seed],
+            "layout": subset,
+            "log_success_probability": score,
+        })
+        return subset
 
     def _processBatchResults(self, results, paulis):
         evs = []
@@ -879,21 +1060,8 @@ class BiRBTest(ABC):
             circuits.append(final_circuit)
             final_paulis.append(final_pauli)
 
-        # 2) Build pass manager for this depth
-        target = self.backend.target
-        pm3 = generate_preset_pass_manager(
-            optimization_level=3,
-            backend=self.backend,
-            initial_layout=layout,
-            target=target,
-        )
-        pm3.post_optimization = PassManager(
-            [
-                OptimizeSwapBeforeMeasure(),
-                RemoveBarriers(),
-                BarrierBeforeFinalMeasurements(),
-            ]
-        )
+        # 2) Same pass manager as the rest of the experiment
+        pm3 = self._buildPassManager(layout)
 
         # 3) Transpile circuits
         transpiled_circuits = pm3.run(circuits)

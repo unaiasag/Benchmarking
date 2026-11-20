@@ -423,6 +423,9 @@ class BiRBTestCP(BiRBTest):
             # Number of DAG layers per portion: ceil(p*d) or floor(p*d)
             "layer_rounding": self.layer_rounding,
             "layout": [int(q) for q in self.subset],
+            # How the layout was chosen: candidates from the free transpilation
+            # scored by estimated success probability, or VF2 search
+            "layout_selection": self.layout_selection,
             # Measured on the stored circuits, per layer, averaged over depths
             "depth_2q_gate": self.depth_2q_gate,
             "quantity_2q_gate": self.quantity_2q_gate,
