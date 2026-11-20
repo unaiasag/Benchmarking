@@ -2,3 +2,6 @@
 **/.DS_Store
 #**/experiment_results/circuits*
 
+
+# Real-hardware PCRB results (kept out of the repo)
+/experiments_results/

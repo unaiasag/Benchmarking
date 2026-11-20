@@ -407,7 +407,7 @@ def runExperiment(user, sim_type, execution_mode, circuits_folder, output_folder
                        show)
     
 def prepareExperiment(user, sim_type, execution_mode, output_folder, backend, qubits, depths,
-                      circuits_per_depth, shots_per_circuit, percents):
+                      circuits_per_depth, shots_per_circuit, percents, layer_rounding="floor"):
     """
         Prepare an experiment and save the circuits in a file 
 
@@ -437,6 +437,9 @@ def prepareExperiment(user, sim_type, execution_mode, output_folder, backend, qu
 
             percents (list[float]): List of the percents of the circuit
 
+            layer_rounding (string): "floor" (default) or "ceil": number of
+                DAG layers kept for a fraction p of a circuit of depth d
+
             name (string): Name of the experiment
 
     """
@@ -463,7 +466,8 @@ def prepareExperiment(user, sim_type, execution_mode, output_folder, backend, qu
                        user, 
                        circuits_per_depth, 
                        shots_per_circuit, 
-                       percent)
+                       percent,
+                       layer_rounding=layer_rounding)
         
         t.prepareCircuits(file_prefix=file_prefix)
         #t.prepareCircuits_depths_paralellized(file_prefix=file_prefix)

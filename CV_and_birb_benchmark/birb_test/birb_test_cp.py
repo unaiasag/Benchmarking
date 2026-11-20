@@ -50,15 +50,34 @@ class BiRBTestCP(BiRBTest):
 
     def __init__(self, qubits, depths, sim_type, execution_mode, backend_name, account_name,
                  circuits_per_depth=int(1e5), shots_per_circuit=int(1e5),
-                 percent=0.5):
+                 percent=0.5, layer_rounding="floor"):
 
         """
             Before constructing any layer, we call a function to compute the
             appropriate circuit percentage to use.
+
+            Args:
+                layer_rounding (str): Number of DAG layers kept from a circuit
+                    of depth d for a fraction p:
+                        - "floor" (default): floor(p * d), as in the QuSquare
+                          protocol box and the original code. It gives empty
+                          (identity) layers when p * d < 1, so small fractions
+                          are reached on average: the result is interpreted as
+                          the error of a layer with the mean two-qubit gate
+                          content (measured on the executed circuits).
+                        - "ceil": ceil(p * d), as in the definition of
+                          mu-fraction circuits in QuSquare. Never empty for
+                          p > 0, but the smallest layer is one DAG layer of
+                          `Clifford.to_circuit()`, so fractions below that
+                          cost cannot be reached (an error is raised).
         """
 
         super().__init__(qubits, depths, sim_type, execution_mode, backend_name, account_name,
                          circuits_per_depth, shots_per_circuit)
+
+        if layer_rounding not in ("ceil", "floor"):
+            raise ValueError(f"layer_rounding must be 'ceil' or 'floor', got {layer_rounding}")
+        self.layer_rounding = layer_rounding
 
         self.percent = percent
         self.tolerance = 0.005
@@ -141,6 +160,21 @@ class BiRBTestCP(BiRBTest):
         ) = self._getDepthCircuit("transpile_slice", self.reference_tries, self.percent)
 
         console = Console()
+
+        # With ceil the smallest portion is one DAG layer, so the search can
+        # only reach goals above the cost of a single layer. Check it first
+        # to avoid an endless search.
+        if self.layer_rounding == "ceil":
+            min_depth, min_quantity = self._getDepthCircuit(
+                "layer", self.calibration_layers, 1e-12)
+            min_metric = min_depth if metric_name == "Gate depth" else min_quantity
+            if metrics_reference[metric_name] < min_metric - tolerance:
+                raise ValueError(
+                    f"percent={self.percent} is too small for layer_rounding='ceil': "
+                    f"the goal ({metrics_reference[metric_name]:.3f} two-qubit gates per "
+                    f"layer) is below the cost of a single DAG layer of "
+                    f"Clifford.to_circuit() ({min_metric:.3f}). Use a larger percent or "
+                    f"layer_rounding='floor'.")
 
         # Binary search
         while(abs(metrics_reference[metric_name] -
@@ -270,17 +304,18 @@ class BiRBTestCP(BiRBTest):
     def _getPercent(self, qc, percent):
 
         """
-        Takes a Clifford operator selects a portion of it corresponding to
-        `percent` of its total depth. The starting point for extracting
-        this subcircuit is chosen randomly.
+        Takes a circuit and selects a contiguous portion of d_p DAG layers,
+        where d is its total depth (number of DAG layers) and
+        d_p = ceil(percent * d) or floor(percent * d) depending on
+        `self.layer_rounding`. The starting layer s is chosen uniformly at
+        random in [0, d - d_p] (QuSquare, definition of mu-fraction circuits).
 
         Args:
             qc (QuantumCircuit): Circuit to take the percent.
             percent (float): Percent of the circuit to take.
 
         Returns:
-            qc (QuantumCircuit): A circuit composed of `self.percent` percent of the
-            depth of a Clifford circuit on `self.n` qubits.
+            qc (QuantumCircuit): The selected portion of `qc`.
         """
 
         if percent == 1.0:
@@ -289,7 +324,10 @@ class BiRBTestCP(BiRBTest):
         dag = circuit_to_dag(qc)
         layers = list(dag.layers())
         total = len(layers)
-        num = int(np.floor(total * percent))
+        if getattr(self, "layer_rounding", "floor") == "floor":
+            num = int(np.floor(total * percent))
+        else:
+            num = min(total, int(np.ceil(total * percent)))
         start = random.randint(0, total - num)
         end = start + num
 
@@ -382,6 +420,8 @@ class BiRBTestCP(BiRBTest):
         datos = {
             "percent": self.percent,
             "adapted_percent": self.adapted_percent,
+            # Number of DAG layers per portion: ceil(p*d) or floor(p*d)
+            "layer_rounding": self.layer_rounding,
             "layout": [int(q) for q in self.subset],
             # Measured on the stored circuits, per layer, averaged over depths
             "depth_2q_gate": self.depth_2q_gate,
@@ -420,6 +460,8 @@ class BiRBTestCP(BiRBTest):
                 # metrics (older config.json files store the binary-search
                 # estimate in depth_2q_gate / quantity_2q_gate).
                 self.measured_2q_per_depth = data.get("measured_2q_per_depth")
+                # Circuits prepared before this option existed used floor.
+                self.layer_rounding = data.get("layer_rounding", "floor")
 
         except Exception as e:
             print(f"Error loading file {config_path}: {e}")

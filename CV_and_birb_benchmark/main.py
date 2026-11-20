@@ -49,6 +49,9 @@ def loadAndRunExperiments(file):
         if not (isinstance(percents, list) and all(isinstance(p, float) for p in percents)):
             raise ValueError(f"[{name}] 'percents' must be a list of floats")
 
+        if params.get("layer_rounding", "floor") not in ("ceil", "floor"):
+            raise ValueError(f"[{name}] 'layer_rounding' must be 'ceil' or 'floor'")
+
 
     # General config 
     config = data["config"]
@@ -170,6 +173,9 @@ def loadAndPrepareExperiments(file):
         if not (isinstance(percents, list) and all(isinstance(p, float) for p in percents)):
             raise ValueError(f"[{name}] 'percents' must be a list of floats")
 
+        if params.get("layer_rounding", "floor") not in ("ceil", "floor"):
+            raise ValueError(f"[{name}] 'layer_rounding' must be 'ceil' or 'floor'")
+
 
     # General config 
     config = data["config"]
@@ -243,7 +249,8 @@ def loadAndPrepareExperiments(file):
                           depths=params['depths'],
                           circuits_per_depth=params['circuits_per_depth'],
                           shots_per_circuit=params['shots_per_circuit'],
-                          percents=params['percents'])
+                          percents=params['percents'],
+                          layer_rounding=params.get('layer_rounding', 'floor'))
 
 def readAndPlotExperiment(file, datetime):
     """
