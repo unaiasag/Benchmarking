@@ -52,6 +52,10 @@ def loadAndRunExperiments(file):
         if params.get("layer_rounding", "floor") not in ("ceil", "floor"):
             raise ValueError(f"[{name}] 'layer_rounding' must be 'ceil' or 'floor'")
 
+        for key in ("reference_tries", "calibration_layers"):
+            if key in params and not (isinstance(params[key], int) and params[key] > 1):
+                raise ValueError(f"[{name}] '{key}' must be an integer greater than 1")
+
 
     # General config 
     config = data["config"]
@@ -176,6 +180,10 @@ def loadAndPrepareExperiments(file):
         if params.get("layer_rounding", "floor") not in ("ceil", "floor"):
             raise ValueError(f"[{name}] 'layer_rounding' must be 'ceil' or 'floor'")
 
+        for key in ("reference_tries", "calibration_layers"):
+            if key in params and not (isinstance(params[key], int) and params[key] > 1):
+                raise ValueError(f"[{name}] '{key}' must be an integer greater than 1")
+
 
     # General config 
     config = data["config"]
@@ -250,7 +258,9 @@ def loadAndPrepareExperiments(file):
                           circuits_per_depth=params['circuits_per_depth'],
                           shots_per_circuit=params['shots_per_circuit'],
                           percents=params['percents'],
-                          layer_rounding=params.get('layer_rounding', 'floor'))
+                          layer_rounding=params.get('layer_rounding', 'floor'),
+                          reference_tries=params.get('reference_tries', 5000),
+                          calibration_layers=params.get('calibration_layers', 5000))
 
 def readAndPlotExperiment(file, datetime):
     """

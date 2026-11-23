@@ -743,7 +743,7 @@ class BiRBTest(ABC):
         most_common_subset, _ = counter.most_common(1)[0]
         return list(most_common_subset)  # sorted physical indices
 
-    def _buildPassManager(self, subset):
+    def _buildPassManager(self, subset, seed_transpiler=None):
         """
         Pass manager used for every circuit of the experiment: optimization
         level 3, virtual qubit i fixed to physical qubit subset[i], and routing
@@ -756,6 +756,8 @@ class BiRBTest(ABC):
 
         Args:
             subset (list[int]): Physical qubits, one per virtual qubit.
+            seed_transpiler (int | None): Seed of the stochastic passes
+                (used by the binary search to get reproducible metrics).
 
         Returns:
             StagedPassManager: The configured pass manager.
@@ -764,7 +766,8 @@ class BiRBTest(ABC):
         # restricted coupling_map together with the backend would discard them.
         pm = generate_preset_pass_manager(optimization_level=3,
                                           target=restricted_target(self.backend.target, subset),
-                                          initial_layout=list(subset))
+                                          initial_layout=list(subset),
+                                          seed_transpiler=seed_transpiler)
         pm.post_optimization = PassManager([
                                 OptimizeSwapBeforeMeasure(),
                                 RemoveBarriers(),                 # harmless clean-up

@@ -1,3 +1,4 @@
+import math
 import random
 #from typing import override
 from typing_extensions import override # With older python version
@@ -50,7 +51,8 @@ class BiRBTestCP(BiRBTest):
 
     def __init__(self, qubits, depths, sim_type, execution_mode, backend_name, account_name,
                  circuits_per_depth=int(1e5), shots_per_circuit=int(1e5),
-                 percent=0.5, layer_rounding="floor"):
+                 percent=0.5, layer_rounding="floor", reference_tries=5000,
+                 calibration_layers=5000):
 
         """
             Before constructing any layer, we call a function to compute the
@@ -70,6 +72,11 @@ class BiRBTestCP(BiRBTest):
                           p > 0, but the smallest layer is one DAG layer of
                           `Clifford.to_circuit()`, so fractions below that
                           cost cannot be reached (an error is raised).
+                reference_tries (int): Random Clifford unitaries used to
+                    estimate the reference metric (mu-fraction of the native
+                    circuit).
+                calibration_layers (int): Size of the fixed set of random
+                    Clifford circuits used at every step of the binary search.
         """
 
         super().__init__(qubits, depths, sim_type, execution_mode, backend_name, account_name,
@@ -80,15 +87,30 @@ class BiRBTestCP(BiRBTest):
         self.layer_rounding = layer_rounding
 
         self.percent = percent
-        self.tolerance = 0.005
+
+        # Relative tolerance of the binary search: |layer - reference| must be
+        # below tolerance * reference.
+        self.tolerance = 0.02
 
         # Number of random Clifford unitaries used to estimate the reference
         # metric (mu-fraction of the native circuit).
-        self.reference_tries = 1000
+        self.reference_tries = reference_tries
 
-        # Number of random single layers used to estimate the candidate metric
-        # at each step of the binary search.
-        self.calibration_layers = 1000
+        # Size of the fixed set of random Clifford circuits (common random
+        # numbers) used to evaluate every candidate of the binary search.
+        self.calibration_layers = calibration_layers
+
+        # Iteration cap of the binary search. The search halves a list of
+        # plateaus, so 60 iterations would cover 2^60 of them: reaching the
+        # cap never means slow convergence.
+        self.max_search_iterations = 60
+
+        # Transpiler seed used during the search, so that the metric is a
+        # deterministic function of the percent on the fixed set of circuits.
+        self.search_seed = 1234
+
+        # Details of the binary search (stored in config.json)
+        self.search_info = None
 
         self.adapted_percent = -1
         self.depth_2q_gate = -1
@@ -123,29 +145,39 @@ class BiRBTestCP(BiRBTest):
             of the native circuit of a Clifford unitary. Both metrics are
             computed on `self.subset` with the experiment pass manager.
 
+            Every candidate percent is evaluated on the same fixed set of
+            `self.calibration_layers` random Clifford circuits, with fixed
+            random starting points and a fixed transpiler seed (common random
+            numbers). The metric is then a deterministic step function of the
+            percent: all the circuits of depth d gain one layer when p crosses
+            k / d. The search is a bisection over these plateaus, and the
+            adapted percent is the midpoint of the chosen plateau.
+
+            Outcomes:
+                - "within_tolerance": a candidate is within the relative
+                  tolerance of the reference.
+                - "closest_side_of_jump": the reference lies inside a jump of
+                  the step function, so no percent can reach it; the plateau on
+                  the side of the jump closest to the reference is returned and
+                  a warning is printed.
+                - An error is raised if the reference is 0, if it is above the
+                  metric of the whole circuit, or if the iteration cap is
+                  reached without collapsing the interval.
+
             Args:
                 type (str): Specifies the metric used for comparison. Accepted values are:
                     - "depth": Compares the depth of two-qubit gates.
                     - "quantity": Compares the number of two-qubit gates.
-                tolerance (float): Acceptable error margin for the metric comparison.
+                tolerance (float): Relative tolerance: the search stops when
+                    |layer - reference| <= tolerance * reference.
 
             Return:
-                mid_percent (float): the adapted percent.
+                adapted_percent (float): the adapted percent.
                 metrics_reference (dict): metrics per layer of the
                     mu-fraction of the native circuit (the goal).
                 metrics_layer (dict): metrics of a single layer at the
-                    adapted percent (search estimate).
+                    adapted percent, on the fixed set of circuits.
         """
-
-        low_percent, mid_percent, up_percent = 0, 0.5, 1
-
-        # Two-qubit gate depth and number per layer of the mu-fraction of the
-        # native circuit (transpile the unitary, then take the percent)
-        metrics_reference = {"Gate depth": 0.0, "Gate quantity": 0.0}
-
-        # Two-qubit gate depth and number of a single layer (take the percent
-        # of the abstract circuit, then transpile it on its own)
-        metrics_layer = {"Gate depth": 0.0, "Gate quantity": 0.0}
 
         if(type == "depth"):
             metric_name = "Gate depth"
@@ -154,80 +186,174 @@ class BiRBTestCP(BiRBTest):
         else:
             raise Exception (f"Parameter {type} not valid")
 
-        (
-            metrics_reference["Gate depth"],
-            metrics_reference["Gate quantity"]
-        ) = self._getDepthCircuit("transpile_slice", self.reference_tries, self.percent)
-
         console = Console()
 
+        # Reference: mu-fraction of the native circuit (transpile the
+        # unitary, then take the percent)
+        ref = self._getDepthCircuit("transpile_slice", self.reference_tries, self.percent)
+        metrics_reference = {"Gate depth": ref[0], "Gate quantity": ref[1]}
+        reference_sem = {"Gate depth": ref[2], "Gate quantity": ref[3]}
+        target = metrics_reference[metric_name]
+
+        if target <= 0:
+            raise ValueError(
+                f"percent={self.percent} is too small: the reference portions of the "
+                f"native circuit contain no two-qubit gates, so there is nothing to match.")
+
+        abs_tolerance = tolerance * target
+
+        # Fixed set of circuits (common random numbers): Clifford circuit,
+        # its DAG layers and a random number that fixes the starting layer.
+        pool = []
+        for _ in range(self.calibration_layers):
+            circuit = random_clifford(self.qubits).to_circuit()
+            pool.append((circuit, list(circuit_to_dag(circuit).layers()), random.random()))
+
+        evaluations = {}
+
+        def evaluate(percent):
+            if percent not in evaluations:
+                d, q, sd, sq = self._getDepthCircuit(
+                    "layer", len(pool), percent, pool=pool,
+                    seed_transpiler=self.search_seed)
+                evaluations[percent] = {"Gate depth": d, "Gate quantity": q,
+                                        "Gate depth SEM": sd, "Gate quantity SEM": sq}
+            return evaluations[percent]
+
         # With ceil the smallest portion is one DAG layer, so the search can
-        # only reach goals above the cost of a single layer. Check it first
-        # to avoid an endless search.
+        # only reach goals above the cost of a single layer.
         if self.layer_rounding == "ceil":
-            min_depth, min_quantity = self._getDepthCircuit(
-                "layer", self.calibration_layers, 1e-12)
-            min_metric = min_depth if metric_name == "Gate depth" else min_quantity
-            if metrics_reference[metric_name] < min_metric - tolerance:
+            min_metric = evaluate(1e-12)[metric_name]
+            if target < min_metric - abs_tolerance:
                 raise ValueError(
                     f"percent={self.percent} is too small for layer_rounding='ceil': "
-                    f"the goal ({metrics_reference[metric_name]:.3f} two-qubit gates per "
+                    f"the goal ({target:.3f} two-qubit gates per "
                     f"layer) is below the cost of a single DAG layer of "
                     f"Clifford.to_circuit() ({min_metric:.3f}). Use a larger percent or "
                     f"layer_rounding='floor'.")
 
-        # Binary search
-        while(abs(metrics_reference[metric_name] -
-            metrics_layer[metric_name]) >= tolerance):
+        # With floor (and ceil) the number of layers of a circuit of depth d
+        # only changes when the percent crosses k / d, so the metric on the
+        # fixed set is constant between consecutive breakpoints k / d. The
+        # binary search runs over these plateaus (represented by their
+        # midpoints), which gives the same result as halving [0, 1] until the
+        # interval collapses, with far fewer evaluations.
+        pool_depths = {len(dag_layers) for _, dag_layers, _ in pool}
+        breakpoints = sorted({0.0, 1.0} | {k / d for d in pool_depths for k in range(1, d)})
+        plateaus = list(zip(breakpoints[:-1], breakpoints[1:]))
 
-            mid_percent = (low_percent + up_percent)/2
+        def midpoint(index):
+            start, end = plateaus[index]
+            return (start + end) / 2
 
-            console.print(Panel.fit(
-                f"[bold blue]🔎 Binary search step[/bold blue]\nLow:"
-                f"{low_percent}   Mid: {mid_percent}   Up: {up_percent}",
-                border_style="cyan",
-                title="Binary Search"
-            ))
+        lo, hi = 0, len(plateaus) - 1
+        status = None
+        iterations = 0
+        adapted_percent = None
 
-            (
-                metrics_layer["Gate depth"],
-                metrics_layer["Gate quantity"]
-            ) = self._getDepthCircuit("layer", self.calibration_layers, mid_percent)
+        # Binary search over the plateaus
+        while lo <= hi:
+            iterations += 1
+            if iterations > self.max_search_iterations:
+                raise RuntimeError(
+                    f"The binary search did not reach the desired percent: no candidate "
+                    f"within {tolerance:.2%} of the reference ({target:.4f}) after "
+                    f"{self.max_search_iterations} iterations.")
 
+            index = (lo + hi) // 2
+            mid_percent = midpoint(index)
+            metrics = evaluate(mid_percent)
+            difference = metrics[metric_name] - target
 
-            table = Table(title="📈 Metric results (per layer)", border_style="green")
+            table = Table(title=f"🔎 Binary search step {iterations} "
+                                f"(percent {mid_percent:.8f}, plateau {index + 1}/{len(plateaus)})",
+                          border_style="green")
             table.add_column("Metric", justify="left", style="cyan", no_wrap=True)
             table.add_column("Goal", justify="center")
             table.add_column("Obtained", justify="center")
-
-            table.add_row("▶ "+metric_name,
-                          str(metrics_reference[metric_name]),
-                          str(metrics_layer[metric_name]))
-
-            table.add_row("Difference", str(tolerance),
-                          str(abs(metrics_reference[metric_name] -
-                          metrics_layer[metric_name])))
-
-            if(metric_name == "Gate depth"): other_metric = "Gate quantity"
-            else: other_metric = "Gate depth"
-            table.add_row(other_metric,
-                          str(metrics_reference[other_metric]),
-                          str(metrics_layer[other_metric]))
-
+            for name in ("Gate quantity", "Gate depth"):
+                table.add_row(name, f"{metrics_reference[name]:.4f}", f"{metrics[name]:.4f}")
+            table.add_row("Relative difference", f"{tolerance:.2%} allowed",
+                          f"{difference / target:+.2%}")
             console.print(table)
 
+            if abs(difference) <= abs_tolerance:
+                status = "within_tolerance"
+                adapted_percent = mid_percent
+                break
 
-            if(metrics_layer[metric_name] <
-                   metrics_reference[metric_name]):
-
-                low_percent = mid_percent
+            if difference < 0:
+                lo = index + 1
             else:
+                hi = index - 1
 
-                up_percent = mid_percent
+        jump = None
+        if status is None:
+            # The reference lies between plateau `hi` and plateau `lo` = hi + 1
+            if lo >= len(plateaus):
+                raise ValueError(
+                    f"percent={self.percent} cannot be reached: the reference "
+                    f"({target:.4f}) is above the metric of the largest portions of "
+                    f"Clifford.to_circuit() ({evaluate(midpoint(len(plateaus) - 1))[metric_name]:.4f}).")
+            if hi < 0:
+                raise ValueError(
+                    f"percent={self.percent} cannot be reached: the reference "
+                    f"({target:.4f}) is below the metric of the smallest portions "
+                    f"({evaluate(midpoint(0))[metric_name]:.4f}).")
+            status = "closest_side_of_jump"
+            low_percent, up_percent = midpoint(hi), midpoint(lo)
+            low_metrics, up_metrics = evaluate(low_percent), evaluate(up_percent)
+            jump = {
+                "breakpoint": plateaus[lo][0],
+                "low_percent": low_percent,
+                "low_metrics": low_metrics,
+                "up_percent": up_percent,
+                "up_metrics": up_metrics,
+            }
+            if abs(low_metrics[metric_name] - target) <= abs(up_metrics[metric_name] - target):
+                adapted_percent = low_percent
+            else:
+                adapted_percent = up_percent
+            console.print(
+                f"[bold yellow]⚠️  The reference ({target:.4f}) lies inside a jump of the "
+                f"metric ({low_metrics[metric_name]:.4f} → {up_metrics[metric_name]:.4f} at "
+                f"percent {plateaus[lo][0]:.8f}); no percent reaches it within "
+                f"{tolerance:.2%}. Using the closest side: percent {adapted_percent:.8f} "
+                f"({evaluations[adapted_percent][metric_name]:.4f}).[/]")
 
-        return mid_percent, metrics_reference, metrics_layer
+        metrics_layer = evaluations[adapted_percent]
+        layer_sem = {"Gate depth": metrics_layer["Gate depth SEM"],
+                     "Gate quantity": metrics_layer["Gate quantity SEM"]}
 
-    def _getDepthCircuit(self, method, num_tries, percent):
+        noisy = max(reference_sem[metric_name], layer_sem[metric_name]) > abs_tolerance / 2
+        if noisy:
+            console.print(
+                f"[bold yellow]⚠️  Statistical error of the metrics (reference "
+                f"{reference_sem[metric_name]:.4f}, layer {layer_sem[metric_name]:.4f}) is "
+                f"above half the tolerance ({abs_tolerance / 2:.4f}); consider increasing "
+                f"reference_tries / calibration_layers.[/]")
+
+        self.search_info = {
+            "metric": metric_name,
+            "status": status,
+            "relative_tolerance": tolerance,
+            "iterations": iterations,
+            "max_iterations": self.max_search_iterations,
+            "num_plateaus": len(plateaus),
+            "reference_tries": self.reference_tries,
+            "calibration_layers": self.calibration_layers,
+            "reference_sem": reference_sem,
+            "layer_sem": layer_sem,
+            "sem_above_half_tolerance": noisy,
+            "relative_difference": (metrics_layer[metric_name] - target) / target,
+            "jump": jump,
+        }
+
+        return adapted_percent, metrics_reference, {
+            "Gate depth": metrics_layer["Gate depth"],
+            "Gate quantity": metrics_layer["Gate quantity"]}
+
+    def _getDepthCircuit(self, method, num_tries, percent, pool=None, seed_transpiler=None):
         """
             Compute the mean two-qubit gate depth and number of two-qubit gates
             *per layer*, transpiling with the experiment pass manager (fixed
@@ -249,48 +375,72 @@ class BiRBTestCP(BiRBTest):
 
                 percent (float): Fraction of the circuit used for each layer.
 
+                pool (list | None): For "layer": fixed set of
+                    (circuit, DAG layers, random number) used instead of new
+                    random circuits (common random numbers).
+
+                seed_transpiler (int | None): Transpiler seed.
+
             Returns:
                 - The average depth of the two-qubit gates per layer.
                 - The average number of two-qubit gates per layer.
+                - The standard error of the mean of the depth.
+                - The standard error of the mean of the number of gates.
         """
 
         console = Console()
         console.print(f"[bold magenta]⚙️  Computing {method} "
                       f"circuit metrics ({num_tries} circuits)...[/bold magenta]")
 
-        pm = self._buildPassManager(self.subset)
+        pm = self._buildPassManager(self.subset, seed_transpiler=seed_transpiler)
+
+        # Circuits are transpiled in batches and only their metrics are kept:
+        # the transpiled circuits span the whole device, so keeping thousands
+        # of them at once can exhaust the memory.
+        batch_size = 250
+        depths, gates = [], []
 
         if(method == "transpile_slice"):
-            circuits = []
-            for _ in range(num_tries):
-                qc = QuantumCircuit(self.qubits)
-                qc.append(random_clifford(self.qubits), range(self.qubits))
-                circuits.append(qc)
+            for start in range(0, num_tries, batch_size):
+                circuits = []
+                for _ in range(min(batch_size, num_tries - start)):
+                    qc = QuantumCircuit(self.qubits)
+                    qc.append(random_clifford(self.qubits), range(self.qubits))
+                    circuits.append(qc)
 
-            transpiled = pm.run(circuits)
-            portions = [self._getPercent(tc, percent) for tc in transpiled]
-
-            mean_depth = statistics.mean(depth_2q_gates(c) for c in portions)
-            mean_gates = statistics.mean(count_2q_gates(c) for c in portions)
+                for tc in pm.run(circuits):
+                    portion = self._getPercent(tc, percent)
+                    depths.append(depth_2q_gates(portion))
+                    gates.append(count_2q_gates(portion))
 
         elif(method == "layer"):
-            # The layers are generated with the candidate percent
-            previous_percent = self.adapted_percent
-            self.adapted_percent = percent
-            try:
-                layers = [self._generateRandomLayer()[1] for _ in range(num_tries)]
-            finally:
-                self.adapted_percent = previous_percent
+            total = len(pool) if pool is not None else num_tries
+            for start in range(0, total, batch_size):
+                if pool is not None:
+                    # Fixed set of circuits and starting points
+                    layers = [self._getPercent(circuit, percent, u=u, layers=dag_layers)
+                              for circuit, dag_layers, u in pool[start:start + batch_size]]
+                else:
+                    # The layers are generated with the candidate percent
+                    previous_percent = self.adapted_percent
+                    self.adapted_percent = percent
+                    try:
+                        layers = [self._generateRandomLayer()[1]
+                                  for _ in range(min(batch_size, total - start))]
+                    finally:
+                        self.adapted_percent = previous_percent
 
-            transpiled = pm.run(layers)
-
-            mean_depth = statistics.mean(depth_2q_gates(c) for c in transpiled)
-            mean_gates = statistics.mean(count_2q_gates(c) for c in transpiled)
+                for tc in pm.run(layers):
+                    depths.append(depth_2q_gates(tc))
+                    gates.append(count_2q_gates(tc))
 
         else:
             raise Exception(f"Method {method} not valid")
 
-        return mean_depth, mean_gates
+        def sem(values):
+            return statistics.stdev(values) / math.sqrt(len(values)) if len(values) > 1 else 0.0
+
+        return statistics.mean(depths), statistics.mean(gates), sem(depths), sem(gates)
 
     def _layoutSelectionCircuits(self, num_circuits=200):
         """
@@ -301,7 +451,7 @@ class BiRBTestCP(BiRBTest):
         """
         return [random_clifford(self.qubits).to_circuit() for _ in range(num_circuits)]
 
-    def _getPercent(self, qc, percent):
+    def _getPercent(self, qc, percent, u=None, layers=None):
 
         """
         Takes a circuit and selects a contiguous portion of d_p DAG layers,
@@ -313,6 +463,10 @@ class BiRBTestCP(BiRBTest):
         Args:
             qc (QuantumCircuit): Circuit to take the percent.
             percent (float): Percent of the circuit to take.
+            u (float | None): If given, a number in [0, 1) that fixes the
+                starting layer (s = floor(u * (d - d_p + 1))) instead of a new
+                random one. Used for common random numbers.
+            layers (list | None): Precomputed `circuit_to_dag(qc).layers()`.
 
         Returns:
             qc (QuantumCircuit): The selected portion of `qc`.
@@ -321,14 +475,17 @@ class BiRBTestCP(BiRBTest):
         if percent == 1.0:
             return qc.copy()
 
-        dag = circuit_to_dag(qc)
-        layers = list(dag.layers())
+        if layers is None:
+            layers = list(circuit_to_dag(qc).layers())
         total = len(layers)
         if getattr(self, "layer_rounding", "floor") == "floor":
             num = int(np.floor(total * percent))
         else:
             num = min(total, int(np.ceil(total * percent)))
-        start = random.randint(0, total - num)
+        if u is None:
+            start = random.randint(0, total - num)
+        else:
+            start = min(total - num, int(u * (total - num + 1)))
         end = start + num
 
         qc2 = QuantumCircuit(*qc.qregs, *qc.cregs, name=f"{qc.name}_sub")
@@ -381,7 +538,7 @@ class BiRBTestCP(BiRBTest):
         # 2. Adapted percent
         if(self.percent == 1.0):
             self.adapted_percent = 1.0
-            ref_depth, ref_quantity = self._getDepthCircuit(
+            ref_depth, ref_quantity, _, _ = self._getDepthCircuit(
                 "transpile_slice", self.reference_tries, self.percent)
             metrics_reference = {"Gate depth": ref_depth, "Gate quantity": ref_quantity}
             metrics_search = None
@@ -438,6 +595,8 @@ class BiRBTestCP(BiRBTest):
             # Estimate of the binary search at the adapted percent: a single
             # layer transpiled on its own (it may differ from the measured
             # values because routing is shared by the layers of a circuit)
+            # Binary search details: status, tolerance, jump, statistical errors
+            "binary_search": self.search_info,
             "search_estimate_2q_per_layer": None if metrics_search is None else {
                 "2q_count_per_layer": metrics_search["Gate quantity"],
                 "2q_depth_per_layer": metrics_search["Gate depth"],
