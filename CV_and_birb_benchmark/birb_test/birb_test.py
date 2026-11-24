@@ -156,6 +156,16 @@ def _is_2q_gate(instruction):
     """True for gates acting on two or more qubits (barriers excluded)."""
     return instruction.operation.name != "barrier" and len(instruction.qubits) >= 2
 
+# Version of the format of the files written by this code (config.json,
+# results_*.json, qubit_properties_*.json). Files without "format_version"
+# were written by the code before the fix/pcrb-errors branch, whose fields
+# have a different meaning (for example, depth_2q_gate was the binary-search
+# estimate with a free layout instead of the value measured on the executed
+# circuits). Increase it whenever a field is added, removed or changes meaning
+# in files that are used for data.
+FORMAT_VERSION = 2
+
+
 def count_2q_gates(circuit):
     """Number of two-qubit gates in a circuit (barriers are not counted)."""
     return sum(1 for instruction in circuit.data if _is_2q_gate(instruction))

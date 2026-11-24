@@ -16,7 +16,7 @@ from rich.align import Align
 from rich.table import Table
 
 from birb_test import BiRBTest
-from birb_test.birb_test import count_2q_gates, depth_2q_gates
+from birb_test.birb_test import count_2q_gates, depth_2q_gates, FORMAT_VERSION
 
 class BiRBTestCP(BiRBTest):
     """
@@ -575,6 +575,7 @@ class BiRBTestCP(BiRBTest):
             m["2q_depth_per_layer"] for m in self.measured_2q_per_depth.values())
 
         datos = {
+            "format_version": FORMAT_VERSION,
             "percent": self.percent,
             "adapted_percent": self.adapted_percent,
             # Number of DAG layers per portion: ceil(p*d) or floor(p*d)

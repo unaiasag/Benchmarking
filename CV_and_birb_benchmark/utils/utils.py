@@ -14,6 +14,7 @@ from rich.align import Align
 from datetime import datetime
 
 from birb_test import BiRBTestCP
+from birb_test.birb_test import FORMAT_VERSION
 
 
 def percentFolder(experiment_folder, percent):
@@ -803,6 +804,7 @@ def saveData(results_per_percent,
     results_to_save = [(item[0], item[1], item[2]) for item in results_per_percent]
 
     data = {
+        "format_version": FORMAT_VERSION,
         "backend_name": backend_name,
         "qubits": qubits,
         "circuits_per_depth": circuits_per_depth,
@@ -851,6 +853,7 @@ def saveCalibration(backend_name,
 
     
     data = {
+        "format_version": FORMAT_VERSION,
         "backend_name": backend_name,
         "qubits": qubits,
         "time_utc": time_utc,
