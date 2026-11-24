@@ -198,10 +198,25 @@ def plotEvolutionPercent(results_per_percent,
     if show:
         plt.show()
 
-def fitModel(results_per_depth, valid_depths, n, tolerance=0.5, initial_points=3, show=False):
+def fitModel(results_per_depth, valid_depths, n, sem_factor=3.0, min_resolved_depths=3,
+             decay_check=0.5, show=False):
 
     """
     Given the results of a test, fits an exponential model to the data.
+
+    Point selection (the same rule for every experiment, old or new):
+        1. A depth is resolved if its mean is positive and at least
+           sem_factor times its standard error of the mean (SEM). The SEM is
+           the standard deviation over circuits divided by sqrt(number of
+           circuits), so it includes both circuit-to-circuit and shot noise.
+        2. The fit uses the depths, in increasing order, up to the first one
+           that is not resolved: that depth and all larger ones are excluded.
+        3. With fewer than min_resolved_depths resolved depths the fit is done
+           anyway (if there are at least 2) but it is flagged as not reliable.
+           With fewer than 2 there is no fit (NaN).
+        4. A warning is given if the mean of the largest depth is above
+           decay_check: the decay is not sampled enough (add larger depths).
+    Whether the decay is exponential is not used to select points.
 
     Args:
         results_per_depth (list[list[float]]): List of results for each
@@ -212,10 +227,13 @@ def fitModel(results_per_depth, valid_depths, n, tolerance=0.5, initial_points=3
 
         n (int): Number of qubits.
 
-        tolerance (float): Allowed distance from one point to the expected line
-        in linear regression 
+        sem_factor (float): A depth is resolved if mean >= sem_factor * SEM
 
-        initial_points (int): Number of points to start making linear regression
+        min_resolved_depths (int): Minimum number of resolved depths for a
+                                   reliable fit
+
+        decay_check (float): Warn if the mean of the largest depth is above
+                             this value
 
         show (bool): If true, plot the regression
 
@@ -226,59 +244,88 @@ def fitModel(results_per_depth, valid_depths, n, tolerance=0.5, initial_points=3
         p_fit (float): Estimated polarization per layer.
 
         mean_infidelity (float): Estimated average infidelity per layer.
-        
+
         mean_per_depth (list[float]): Mean of the results for each depth.
+
+        fit_info (dict): Means, SEMs, resolved depths, depths used and
+                         excluded, reliability flag and warnings.
     """
 
-    log_mean_per_depth = []
     mean_per_depth = []
-    log_valid_depths = []
-    for i, depth_results in enumerate(results_per_depth):
-        mean = statistics.mean(depth_results)
-        mean_per_depth.append(mean)
+    sem_per_depth = []
+    for depth, depth_results in zip(valid_depths, results_per_depth):
+        if len(depth_results) < 2:
+            raise ValueError(f"Depth {depth} has {len(depth_results)} circuit(s): "
+                             f"at least 2 are needed to compute its SEM")
+        mean_per_depth.append(float(statistics.mean(depth_results)))
+        sem_per_depth.append(float(statistics.stdev(depth_results) / np.sqrt(len(depth_results))))
 
-        # We skip low values
-        if(mean > 0):
-            log_mean_per_depth.append(np.log(mean))
-            log_valid_depths.append(valid_depths[i])
+    resolved = [bool(m > 0 and m >= sem_factor * e) for m, e in zip(mean_per_depth, sem_per_depth)]
 
-
-
-    # Linear regresion for k first points
-    def regression(k):
-        A = np.vstack([log_valid_depths[0:k], np.ones_like(log_valid_depths[0:k])]).T 
-        res = lsq_linear(A, log_mean_per_depth[0:k], bounds=([-np.inf, -np.inf], [0, 0])) 
-        logP_fit, logA_fit = res.x
-        return logP_fit, logA_fit
-
-    logP_fit, logA_fit = regression(initial_points)
-
-    # Check if the next point is so far from the predicted line
-    k = initial_points
-    for point in range(initial_points, len(log_mean_per_depth)):
-        expected_y = logP_fit * log_valid_depths[point] + logA_fit
-        real_y = log_mean_per_depth[point]
-
-        if(abs(real_y - expected_y) > tolerance):
+    # Increasing depth; stop at the first depth that is not resolved
+    order = sorted(range(len(valid_depths)), key=lambda i: valid_depths[i])
+    used = []
+    for i in order:
+        if not resolved[i]:
             break
+        used.append(i)
+    depths_used = [valid_depths[i] for i in used]
+    depths_excluded = [valid_depths[i] for i in order if i not in used]
 
-        k += 1
-        logP_fit, logA_fit = regression(k)
+    warnings_list = []
+    reliable = len(used) >= min_resolved_depths
+    if not reliable:
+        warnings_list.append(f"only {len(used)} resolved depth(s) {depths_used} "
+                             f"(minimum {min_resolved_depths}): the fit is not reliable")
+    largest = order[-1] if order else None
+    if largest is not None and mean_per_depth[largest] > decay_check:
+        warnings_list.append(f"the mean at the largest depth ({valid_depths[largest]}) is "
+                             f"{mean_per_depth[largest]:.3f} > {decay_check}: the decay is not "
+                             f"sampled enough, add larger depths")
 
-    A_fit = np.exp(logA_fit)
-    p_fit = np.exp(logP_fit)
+    if len(used) >= 2:
+        x = np.array(depths_used, dtype=float)
+        y = np.log([mean_per_depth[i] for i in used])
+        A = np.vstack([x, np.ones_like(x)]).T
+        res = lsq_linear(A, y, bounds=([-np.inf, -np.inf], [0, 0]))
+        logP_fit, logA_fit = res.x
+        A_fit = float(np.exp(logA_fit))
+        p_fit = float(np.exp(logP_fit))
+    else:
+        warnings_list.append("fewer than 2 resolved depths: no fit")
+        logP_fit = logA_fit = A_fit = p_fit = float("nan")
+
+    for w in warnings_list:
+        print(f"[yellow][WARNING] fit: {w}[/yellow]")
 
     # Plot linear
-    if show:
-        m_fit = np.linspace(min(valid_depths), max(valid_depths), 200)
+    if show and len(used) >= 2:
+        m_fit = np.linspace(min(depths_used), max(depths_used), 200)
         f_fit = [logA_fit + logP_fit * m for m in m_fit]
         plt.plot(m_fit, f_fit)
-        plt.scatter(log_valid_depths, log_mean_per_depth, color='red', s=40, zorder=4)
+        plt.scatter(depths_used, np.log([mean_per_depth[i] for i in used]), color='red', s=40, zorder=4)
         plt.show()
 
-    mean_infidelity = ((4**n- 1) / 4**n) * (1 - p_fit)
+    mean_infidelity = float(((4**n- 1) / 4**n) * (1 - p_fit))
 
-    return A_fit, p_fit, mean_infidelity, mean_per_depth
+    fit_info = {
+        "rule": "mean > 0 and mean >= sem_factor*SEM; truncated at the first unresolved depth",
+        "sem_factor": sem_factor,
+        "min_resolved_depths": min_resolved_depths,
+        "depths": list(valid_depths),
+        "mean_per_depth": mean_per_depth,
+        "sem_per_depth": sem_per_depth,
+        "resolved": resolved,
+        "depths_used": depths_used,
+        "depths_excluded": depths_excluded,
+        "reliable": reliable,
+        "warnings": warnings_list,
+        "A_fit": A_fit,
+        "p_fit": p_fit,
+        "mean_infidelity": mean_infidelity,
+    }
+
+    return A_fit, p_fit, mean_infidelity, mean_per_depth, fit_info
 
 def runExperiment(user, sim_type, execution_mode, circuits_folder, output_folder, backend, qubits,
                   depths, circuits_per_depth, shots_per_circuit, percents, show=False):
@@ -339,6 +386,9 @@ def runExperiment(user, sim_type, execution_mode, circuits_folder, output_folder
     # per depth, for each percent (None for circuits prepared with older code)
     measured_2q_per_depth_per_percent = []
 
+    # Points used in the fit, SEMs and warnings of each percent
+    fit_per_percent = []
+
     # Jobs, timestamps and calibration dates of the execution of each percent
     execution_per_percent = []
     # Calibration right before the first execution and right after the last one
@@ -384,8 +434,10 @@ def runExperiment(user, sim_type, execution_mode, circuits_folder, output_folder
             A_fit,
             p_fit,
             mean_infidelity,
-            mean_per_depth
+            mean_per_depth,
+            fit_info
         ) = fitModel(results, valid_depths, qubits)
+        fit_per_percent.append(fit_info)
 
         infidelities_per_percent.append(mean_infidelity)
         results_per_percent.append((percent,
@@ -443,7 +495,8 @@ def runExperiment(user, sim_type, execution_mode, circuits_folder, output_folder
              filepath_results,
              measured_2q_per_depth_per_percent,
              execution_per_percent,
-             calibration_dates)
+             calibration_dates,
+             fit_per_percent)
 
     for snapshot, name_json, name_pkl in ((calibration_end, file_name_qubit_properties, file_name_target),
                                           (calibration_start, file_name_qubit_properties_before, file_name_target_before)):
@@ -706,7 +759,8 @@ def saveData(results_per_percent,
              file_name,
              measured_2q_per_depth_per_percent=None,
              execution_per_percent=None,
-             calibration_dates=None):
+             calibration_dates=None,
+             fit_per_percent=None):
     """
     Save the data of an experiment in a json file
 
@@ -740,6 +794,9 @@ def saveData(results_per_percent,
             first execution and right after the last one, and whether they
             differ
 
+        fit_per_percent (list[dict] | None): For each percent, the points
+            used in the fit, their SEMs, the fit and its warnings (see fitModel)
+
     """
 
     # We just need to store percent, results, and valid_depths
@@ -756,6 +813,7 @@ def saveData(results_per_percent,
         "measured_2q_per_depth_per_percent": measured_2q_per_depth_per_percent,
         "execution_per_percent": execution_per_percent,
         "calibration_dates": calibration_dates,
+        "fit_per_percent": fit_per_percent,
         "results_saved": results_to_save,
     }
 

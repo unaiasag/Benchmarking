@@ -302,12 +302,10 @@ def readAndPlotExperiment(file, datetime):
 
     # Find all the parameters for the results
     for percent_results in results_saved:
-        A_fit, p_fit, mean_infidelity, mean_per_depth = fitModel(percent_results[1],
-                                                                 percent_results[2],
-                                                                 qubits,
-                                                                 tolerance=0.5,
-                                                                 initial_points=4,
-                                                                 show=False)
+        A_fit, p_fit, mean_infidelity, mean_per_depth, _ = fitModel(percent_results[1],
+                                                                    percent_results[2],
+                                                                    qubits,
+                                                                    show=False)
         results_per_percent.append((
             percent_results[0],
             percent_results[1],
