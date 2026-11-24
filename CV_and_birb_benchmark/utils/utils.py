@@ -1,7 +1,6 @@
 import os
 import json
 import pickle
-import seaborn as sns
 import numpy as np
 import matplotlib.pyplot as plt
 import statistics
@@ -15,6 +14,27 @@ from datetime import datetime
 
 from birb_test import BiRBTestCP
 from birb_test.birb_test import FORMAT_VERSION
+
+# seaborn is only used for the style and colours of the plots; it is optional
+# (it may not be available on every cluster, e.g. QMIO)
+try:
+    import seaborn as sns
+except ImportError:
+    sns = None
+
+
+def _setPlotStyle():
+    if sns is not None:
+        sns.set(style="whitegrid")
+    else:
+        plt.grid(True)
+
+
+def _palette(n):
+    if sns is not None:
+        return sns.color_palette("pastel", n)
+    cmap = plt.get_cmap("tab10")
+    return [cmap(i % 10) for i in range(n)]
 
 
 def percentFolder(experiment_folder, percent):
@@ -89,11 +109,11 @@ def plotMultipleBiRBTests(results_per_percent,
         show (bool): If true show the plots
     """
     
-    sns.set(style="whitegrid")
+    _setPlotStyle()
     plt.figure(figsize=(7, 4))
 
     num_graphics = len(results_per_percent)
-    colors = sns.color_palette("pastel", num_graphics)
+    colors = _palette(num_graphics)
 
     for i, data  in enumerate(results_per_percent): 
 
@@ -168,10 +188,10 @@ def plotEvolutionPercent(results_per_percent,
         show (bool): If true show the plots
     """
 
-    sns.set(style="whitegrid")
+    _setPlotStyle()
     plt.figure(figsize=(7, 4))
 
-    color = sns.color_palette("pastel", 1)[0]
+    color = _palette(1)[0]
 
     percents = [item[0] for item in results_per_percent]
     infidelities_per_percent = [item[5] for item in results_per_percent]
@@ -329,7 +349,8 @@ def fitModel(results_per_depth, valid_depths, n, sem_factor=3.0, min_resolved_de
     return A_fit, p_fit, mean_infidelity, mean_per_depth, fit_info
 
 def runExperiment(user, sim_type, execution_mode, circuits_folder, output_folder, backend, qubits,
-                  depths, circuits_per_depth, shots_per_circuit, percents, show=False):
+                  depths, circuits_per_depth, shots_per_circuit, percents, show=False,
+                  platform="ibm", platform_options=None, chunk_size=None):
     """
         Run an experiment and save the results in a file 
 
@@ -364,6 +385,16 @@ def runExperiment(user, sim_type, execution_mode, circuits_folder, output_folder
             percents (list[float]): List of the percents of the circuit
 
             show (bool): If true, show the plot for each experiment
+
+            platform (string): "ibm" (default) or "qmio"
+
+            platform_options (dict | None): Platform-specific options (QMIO:
+                calibrations_path)
+
+            chunk_size (int | None): Circuits per execution call (None: the
+                default of the platform; IBM sends all the circuits of a
+                percent in one job). The progress is saved after every chunk,
+                so an interrupted execution is resumed by running again.
     """
 
     start_date_str = datetime.today().strftime('%Y-%m-%d_%H-%M')
@@ -395,6 +426,10 @@ def runExperiment(user, sim_type, execution_mode, circuits_folder, output_folder
     # Calibration right before the first execution and right after the last one
     calibration_start = None
     calibration_end = None
+    # Counts of every circuit, per depth, for each percent
+    counts_per_percent = []
+    # Execution checkpoints, marked as saved once the results are written
+    checkpoints = []
 
     for percent in percents:
 
@@ -415,7 +450,11 @@ def runExperiment(user, sim_type, execution_mode, circuits_folder, output_folder
                        user, 
                        circuits_per_depth, 
                        shots_per_circuit, 
-                       percent)
+                       percent,
+                       platform=platform,
+                       platform_options=platform_options)
+        if chunk_size is not None:
+            t.chunk_size = chunk_size
 
         # Each percent has its own subfolder (old experiments: the experiment folder)
         file_prefix = resolvePercentFolder(circuits_folder, percent)
@@ -427,6 +466,10 @@ def runExperiment(user, sim_type, execution_mode, circuits_folder, output_folder
         adapted_percent_per_percent.append(t.getAdaptedPercent())
         measured_2q_per_depth_per_percent.append(t.getMeasured2qPerDepth())
         execution_per_percent.append(t.execution_info)
+        counts_per_percent.append(None if t.counts_per_depth is None else
+                                  {str(d): c for d, c in t.counts_per_depth.items()})
+        if t.checkpoint is not None:
+            checkpoints.append(t.checkpoint)
         if calibration_start is None:
             calibration_start = t.calibration_before
         calibration_end = t.calibration_after
@@ -497,7 +540,23 @@ def runExperiment(user, sim_type, execution_mode, circuits_folder, output_folder
              measured_2q_per_depth_per_percent,
              execution_per_percent,
              calibration_dates,
-             fit_per_percent)
+             fit_per_percent,
+             platform)
+
+    # Counts of every circuit (raw data: they allow, for example, readout
+    # error mitigation or other estimators later)
+    file_name_counts = f"counts_{backend}_{qubits}q_{start_date_str}.json"
+    with open(os.path.join(output_folder, file_name_counts), "w") as f:
+        json.dump({"format_version": FORMAT_VERSION,
+                   "platform": platform,
+                   "backend_name": backend,
+                   "qubits": qubits,
+                   "shots_per_circuit": shots_per_circuit,
+                   "bit_order": "qiskit (clbit 0 is the rightmost character)",
+                   "results_file": file_name_results,
+                   "counts_per_percent": [{"percent": p, "counts_per_depth": c}
+                                          for p, c in zip(percents, counts_per_percent)]}, f)
+    print("Counts saved in file: " + file_name_counts)
 
     for snapshot, name_json, name_pkl in ((calibration_end, file_name_qubit_properties, file_name_target),
                                           (calibration_start, file_name_qubit_properties_before, file_name_target_before)):
@@ -505,12 +564,25 @@ def runExperiment(user, sim_type, execution_mode, circuits_folder, output_folder
             continue
         saveCalibration(backend,
                         qubits,
-                        qubitPropertiesList(snapshot["properties"], layout_qubits),
+                        [q for q in snapshot["qubit_properties"] if q["number"] in layout_qubits],
                         snapshot["target"],
                         os.path.join(output_folder, name_json),
                         os.path.join(output_folder, name_pkl),
                         time_utc=snapshot["time"],
-                        last_update_date=snapshot["last_update_date"])
+                        last_update_date=snapshot["last_update_date"],
+                        source=snapshot.get("source"))
+        # QMIO: copy of the calibration file used
+        if snapshot.get("raw_calibration") is not None:
+            name_raw = name_json.replace("qubit_properties_", "calibration_", 1)
+            with open(os.path.join(output_folder, name_raw), "w") as f:
+                json.dump({"format_version": FORMAT_VERSION,
+                           "source": snapshot.get("source"),
+                           "calibration": snapshot["raw_calibration"]}, f)
+
+    # The checkpoints of these executions are now saved: a new execution of
+    # the same circuits starts from scratch (the old checkpoint is archived)
+    for checkpoint in checkpoints:
+        checkpoint.mark_saved(file_name_results)
 
     plotMultipleBiRBTests(results_per_percent,
                           backend,
@@ -530,9 +602,37 @@ def runExperiment(user, sim_type, execution_mode, circuits_folder, output_folder
                        file_name_results,
                        show)
     
+def preparedPercent(folder, percent, qubits, depths, circuits_per_depth):
+    """
+        config.json of a percent whose circuits are already prepared with the
+        same settings, or None.
+
+        The folder counts as prepared if its config.json was written by this
+        version of the code for the same percent and number of qubits, and
+        every depth file exists with circuits_per_depth circuits.
+    """
+    config_path = os.path.join(folder, "config.json")
+    if not os.path.isfile(config_path):
+        return None
+    with open(config_path, "r", encoding="utf-8") as f:
+        config = json.load(f)
+    if (config.get("format_version") != FORMAT_VERSION or config.get("percent") != percent
+            or len(config.get("layout", [])) != qubits):
+        return None
+    for depth in depths:
+        path = os.path.join(folder, f"depth_{depth}.pk")
+        if not os.path.isfile(path):
+            return None
+        with open(path, "rb") as f:
+            data = pickle.load(f)
+        if len(data[3]) != circuits_per_depth:
+            return None
+    return config
+
 def prepareExperiment(user, sim_type, execution_mode, output_folder, backend, qubits, depths,
                       circuits_per_depth, shots_per_circuit, percents, layer_rounding="floor",
-                      reference_tries=5000, calibration_layers=5000):
+                      reference_tries=5000, calibration_layers=5000, layout=None,
+                      same_layout_for_all_percents=True, platform="ibm", platform_options=None):
     """
         Prepare an experiment and save the circuits in a file 
 
@@ -573,16 +673,42 @@ def prepareExperiment(user, sim_type, execution_mode, output_folder, backend, qu
             layer_rounding (string): "floor" (default) or "ceil": number of
                 DAG layers kept for a fraction p of a circuit of depth d
 
+            layout (list[int] | None): Physical qubits to use for every
+                percent instead of selecting them
+
+            same_layout_for_all_percents (bool): If True (default), the qubits
+                are selected for the first percent and reused for the others,
+                so that the percents of an experiment are measured on the same
+                qubits (needed to interpolate mu_max between them)
+
+            platform (string): "ibm" (default) or "qmio"
+
+            platform_options (dict | None): Platform-specific options
+
             name (string): Name of the experiment
 
     """
     
+    fixed_layout = None if layout is None else [int(q) for q in layout]
+    fixed_layout_source = None if layout is None else "given in the experiment definition"
+
     for percent in percents:
 
         # Each percent has its own subfolder, so that percents do not overwrite
         # each other's config.json and depth_*.pk
         file_prefix = percentFolder(output_folder, percent)
         os.makedirs(file_prefix, exist_ok=True)
+
+        # Percents already prepared (e.g. by a job that reached its time
+        # limit) are not prepared again; their qubits are reused
+        existing = preparedPercent(file_prefix, percent, qubits, depths, circuits_per_depth)
+        if existing is not None:
+            print(f"[yellow]percent={percent!r} is already prepared in {file_prefix}; "
+                  f"skipping it (delete the folder to prepare it again)[/yellow]")
+            if same_layout_for_all_percents and fixed_layout is None:
+                fixed_layout = list(existing["layout"])
+                fixed_layout_source = f"selected for percent={percent!r} of the same experiment"
+            continue
 
         console = Console()
         panel = Panel(
@@ -604,9 +730,17 @@ def prepareExperiment(user, sim_type, execution_mode, output_folder, backend, qu
                        percent,
                        layer_rounding=layer_rounding,
                        reference_tries=reference_tries,
-                       calibration_layers=calibration_layers)
+                       calibration_layers=calibration_layers,
+                       fixed_layout=fixed_layout,
+                       fixed_layout_source=fixed_layout_source,
+                       platform=platform,
+                       platform_options=platform_options)
         
         t.prepareCircuits(file_prefix=file_prefix)
+
+        if same_layout_for_all_percents and fixed_layout is None:
+            fixed_layout = list(t.subset)
+            fixed_layout_source = f"selected for percent={percent!r} of the same experiment"
         #t.prepareCircuits_depths_paralellized(file_prefix=file_prefix)
         #t.prepareCircuits_circuits_paralellized(file_prefix=file_prefix)
         #t.benchmark_generateCircuit(depth=5, n=20, max_workers=8)
@@ -684,7 +818,7 @@ def plotCliffordVolume(results_per_percent, backend_name, qubits, file_name,
                            showmedians=False)
 
 
-    color = sns.color_palette("pastel", 1)[0]
+    color = _palette(1)[0]
 
     for pc in parts['bodies']:
         pc.set_facecolor(color)
@@ -725,30 +859,6 @@ def plotCliffordVolume(results_per_percent, backend_name, qubits, file_name,
     if(show):
         plt.show()
 
-def qubitPropertiesList(qubit_properties, layout_qubits):
-    """
-        Calibration of the qubits of the layout, as a list of dictionaries.
-
-        Args:
-            qubit_properties (BackendProperties | None): Properties of the backend
-
-            layout_qubits (list[int]): Physical qubits used by the experiment
-
-        Returns:
-            list[dict]: One dictionary per qubit (empty if there are no properties)
-    """
-    if qubit_properties is None:
-        return []
-    keys = ("T1", "T2", "frequency", "anharmonicity", "readout_error",
-            "prob_meas0_prep1", "prob_meas1_prep0", "readout_length")
-    qubit_properties_list = []
-    for i in layout_qubits:
-        qubit_property_dict = {"number": i}
-        for key in keys:
-            qubit_property_dict[key] = qubit_properties.qubit_property(i).get(key, [None])[0]
-        qubit_properties_list.append(qubit_property_dict)
-    return qubit_properties_list
-
 def saveData(results_per_percent, 
              backend_name, 
              qubits, 
@@ -761,7 +871,8 @@ def saveData(results_per_percent,
              measured_2q_per_depth_per_percent=None,
              execution_per_percent=None,
              calibration_dates=None,
-             fit_per_percent=None):
+             fit_per_percent=None,
+             platform="ibm"):
     """
     Save the data of an experiment in a json file
 
@@ -798,6 +909,8 @@ def saveData(results_per_percent,
         fit_per_percent (list[dict] | None): For each percent, the points
             used in the fit, their SEMs, the fit and its warnings (see fitModel)
 
+        platform (str): Provider of the processor ("ibm" or "qmio")
+
     """
 
     # We just need to store percent, results, and valid_depths
@@ -805,6 +918,7 @@ def saveData(results_per_percent,
 
     data = {
         "format_version": FORMAT_VERSION,
+        "platform": platform,
         "backend_name": backend_name,
         "qubits": qubits,
         "circuits_per_depth": circuits_per_depth,
@@ -832,7 +946,8 @@ def saveCalibration(backend_name,
                     filename_qubit_properties,
                     filename_target,
                     time_utc=None,
-                    last_update_date=None):
+                    last_update_date=None,
+                    source=None):
     """
     Save the data of an experiment in a json file
 
@@ -849,6 +964,8 @@ def saveCalibration(backend_name,
 
         last_update_date (str | None): Date of the calibration reported by the backend
 
+        source (str | None): Where the calibration was read from (QMIO: calibration file)
+
     """
 
     
@@ -858,6 +975,7 @@ def saveCalibration(backend_name,
         "qubits": qubits,
         "time_utc": time_utc,
         "last_update_date": last_update_date,
+        "source": source,
         "qubit_properties_list": qubit_properties_list,
     }
 

@@ -1,6 +1,13 @@
 import random
 #from typing import override
-from typing_extensions import override # With older python version
+try:
+    from typing import override              # Python >= 3.12
+except ImportError:
+    try:
+        from typing_extensions import override
+    except ImportError:                      # only a marker: no behaviour
+        def override(func):
+            return func
 
 from qiskit import QuantumCircuit
 

@@ -1,7 +1,14 @@
 import math
 import random
 #from typing import override
-from typing_extensions import override # With older python version
+try:
+    from typing import override              # Python >= 3.12
+except ImportError:
+    try:
+        from typing_extensions import override
+    except ImportError:                      # only a marker: no behaviour
+        def override(func):
+            return func
 import numpy as np
 import json
 import statistics
@@ -16,7 +23,7 @@ from rich.align import Align
 from rich.table import Table
 
 from birb_test import BiRBTest
-from birb_test.birb_test import count_2q_gates, depth_2q_gates, FORMAT_VERSION
+from birb_test.birb_test import count_2q_gates, depth_2q_gates, FORMAT_VERSION, is_connected_subset
 
 class BiRBTestCP(BiRBTest):
     """
@@ -52,7 +59,8 @@ class BiRBTestCP(BiRBTest):
     def __init__(self, qubits, depths, sim_type, execution_mode, backend_name, account_name,
                  circuits_per_depth=int(1e5), shots_per_circuit=int(1e5),
                  percent=0.5, layer_rounding="floor", reference_tries=5000,
-                 calibration_layers=5000):
+                 calibration_layers=5000, fixed_layout=None, fixed_layout_source=None,
+                 platform="ibm", platform_options=None):
 
         """
             Before constructing any layer, we call a function to compute the
@@ -77,10 +85,23 @@ class BiRBTestCP(BiRBTest):
                     circuit).
                 calibration_layers (int): Size of the fixed set of random
                     Clifford circuits used at every step of the binary search.
+                fixed_layout (list[int] | None): Physical qubits to use instead
+                    of selecting them (for example, the qubits selected for
+                    another percent of the same experiment). They must be
+                    connected and have a non-zero estimated success
+                    probability on the current calibration.
+                fixed_layout_source (str | None): Where the fixed layout comes
+                    from (stored in config.json).
+                platform (str): "ibm" (default) or "qmio".
+                platform_options (dict | None): Platform-specific options.
         """
 
         super().__init__(qubits, depths, sim_type, execution_mode, backend_name, account_name,
-                         circuits_per_depth, shots_per_circuit)
+                         circuits_per_depth, shots_per_circuit,
+                         platform=platform, platform_options=platform_options)
+
+        self.fixed_layout = None if fixed_layout is None else [int(q) for q in fixed_layout]
+        self.fixed_layout_source = fixed_layout_source
 
         if layer_rounding not in ("ceil", "floor"):
             raise ValueError(f"layer_rounding must be 'ceil' or 'floor', got {layer_rounding}")
@@ -451,6 +472,44 @@ class BiRBTestCP(BiRBTest):
         """
         return [random_clifford(self.qubits).to_circuit() for _ in range(num_circuits)]
 
+    def _useFixedLayout(self, layout, source=None):
+        """
+        Use given physical qubits instead of selecting them. They are checked
+        on the current calibration: the right number of distinct qubits of the
+        backend, connected, and with a non-zero estimated success probability
+        for the layout-scoring circuits (no instruction with error 1).
+
+        Returns:
+            list[int]: The layout, stored in self.layout_selection with
+                       method "fixed".
+        """
+        layout = [int(q) for q in layout]
+        if len(layout) != self.qubits or len(set(layout)) != len(layout):
+            raise ValueError(f"The fixed layout {layout} must have {self.qubits} distinct qubits")
+        if any(q < 0 or q >= self.backend.num_qubits for q in layout):
+            raise ValueError(f"The fixed layout {layout} has qubits outside the backend "
+                             f"(0..{self.backend.num_qubits - 1})")
+        if not is_connected_subset(self.backend, layout):
+            raise ValueError(f"The fixed layout {layout} is not connected on {self.backend_name}")
+
+        scoring_circuits = []
+        for circuit in self._layoutSelectionCircuits(self.layout_scoring_circuits):
+            circuit.measure_all()
+            scoring_circuits.append(circuit)
+        score = self._scoreLayout(sorted(layout), scoring_circuits)
+        if score == -math.inf:
+            raise ValueError(f"The fixed layout {layout} uses an instruction with error 1 "
+                             f"on the current calibration of {self.backend_name}")
+
+        self.layout_selection = {
+            "method": "fixed",
+            "source": source,
+            "layout": layout,
+            "num_scoring_circuits": len(scoring_circuits),
+            "log_success_probability": score,
+        }
+        return layout
+
     def _getPercent(self, qc, percent, u=None, layers=None):
 
         """
@@ -531,8 +590,11 @@ class BiRBTestCP(BiRBTest):
         console = Console()
 
         # 1. Layout first: the two-qubit gate metrics depend on it.
-        self.subset = self._selectTranspileLayout(
-            circuits=self._layoutSelectionCircuits())
+        if self.fixed_layout is not None:
+            self.subset = self._useFixedLayout(self.fixed_layout, self.fixed_layout_source)
+        else:
+            self.subset = self._selectTranspileLayout(
+                circuits=self._layoutSelectionCircuits())
         console.print(f"[bold green]Selected physical qubits:[/] {self.subset}")
 
         # 2. Adapted percent

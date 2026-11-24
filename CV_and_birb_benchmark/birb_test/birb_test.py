@@ -30,17 +30,15 @@ from qiskit.transpiler.passes import (
 )
 from qiskit.transpiler.passes import ApplyLayout, VF2Layout
 from qiskit.transpiler.passes.layout.vf2_layout import VF2LayoutStopReason
-from qiskit_aer import AerSimulator 
-from qiskit_ibm_runtime import QiskitRuntimeService
-from qiskit_aer.noise import NoiseModel
-from qiskit_ibm_runtime import SamplerV2, Session
-from qiskit_ibm_runtime.fake_provider import FakeProviderForBackendV2 
 
 from rich.progress import Progress, TextColumn, BarColumn, TimeElapsedColumn
 from rich.console import Console
 from rich.panel import Panel
 from rich.align import Align
 import networkx as nx
+
+from birb_test.backends import make_platform
+from birb_test.execution_checkpoint import ExecutionCheckpoint, files_fingerprint
 
 from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor, as_completed
 
@@ -241,7 +239,8 @@ class BiRBTest(ABC):
     circuits on an IBM processor, either real or simulated.
     """
 
-    def __init__(self, qubits, depths, sim_type, execution_mode, backend_name, account_name, circuits_per_depth = int(1e5), shots_per_circuit = int(1e5)):
+    def __init__(self, qubits, depths, sim_type, execution_mode, backend_name, account_name, circuits_per_depth = int(1e5), shots_per_circuit = int(1e5),
+                 platform="ibm", platform_options=None):
         """
         Constructor for the benchmark test class.
 
@@ -262,6 +261,11 @@ class BiRBTest(ABC):
             circuits_per_depth (int): Number of random circuits to generate and test for each depth.
 
             shots_per_circuit (int): Number of shots we make for each circuit.
+
+            platform (str): Provider of the processor: "ibm" (default) or "qmio".
+
+            platform_options (dict | None): Platform-specific options (QMIO:
+                calibrations_path).
         """
 
         self.qubits = qubits
@@ -284,70 +288,23 @@ class BiRBTest(ABC):
         self.calibration_before = None
         self.calibration_after = None
         self.execution_info = None
+        # Counts of every executed circuit, by depth, and checkpoint of the
+        # execution of the prepared circuits; filled by run()
+        self.counts_per_depth = None
+        self.checkpoint = None
 
-        service = QiskitRuntimeService(name=account_name)
-
-        if(self.sim_type == "aer"):
-            try:
-                backend = service.backend(backend_name)
-            except Exception:
-                print("Error: Backend " + backend_name + " not found.")
-                sys.exit(1)
-
-            noise_real_model = NoiseModel.from_backend(backend)
-
-            # Create noisy simulator backend
-            basis_gates = backend.configuration().basis_gates
-            cmap = backend.configuration().coupling_map
-
-            self.sim_noise = AerSimulator(
-                noise_model=noise_real_model,
-                basis_gates=basis_gates,
-                coupling_map=cmap,
-            )
-            self.passmanager = generate_preset_pass_manager(optimization_level=3, 
-                                                            backend=self.sim_noise)
-            self.passmanager.post_optimization = PassManager([
-                                        OptimizeSwapBeforeMeasure(),
-                                        RemoveBarriers(),                 # harmless clean-up
-                                        BarrierBeforeFinalMeasurements(), # preserves measurement structure
-                                        ])
-
-        elif(self.sim_type == "fake" or self.sim_type == "noiseless"):
-            try:
-                self.backend = FakeProviderForBackendV2().backend(backend_name)
-            except Exception:
-                print("Error: Backend " + backend_name + " not found.")
-                sys.exit(1)
-
-            self.backend.refresh(service)
-            self.sampler = SamplerV2(self.backend)
-            #basis_gates = self.backend.configuration().basis_gates
-            #cmap = self.backend.configuration().coupling_map
-            #target = self.backend.target
-            self.passmanager = generate_preset_pass_manager(optimization_level=3, 
-                                                            backend=self.backend,
-                                                            #target=target
-                                                            #basis_gates=basis_gates,
-                                                            #coupling_map=cmap
-                                                            )   
-            self.passmanager.post_optimization = PassManager([
-                                                OptimizeSwapBeforeMeasure(),
-                                                RemoveBarriers(),                 # harmless clean-up
-                                                BarrierBeforeFinalMeasurements(), # preserves measurement structure
-                                                ])
-
-        elif(self.sim_type == "real"):
-            try:
-                self.backend = service.backend(backend_name)
-                self.sampler = SamplerV2(self.backend)
-            except Exception:
-                print("Error: Backend " + backend_name + " not found.")
-                sys.exit(1)
-
-        else:
-            print("Select a valid simulator: 'fake', 'aer' or 'real'")
-            sys.exit(1)
+        # Provider of the processor (IBM or QMIO): backend, execution and
+        # calibration. See birb_test/backends.py
+        self.platform = make_platform(platform, backend_name, sim_type, execution_mode,
+                                      account_name, **(platform_options or {}))
+        self.backend = self.platform.backend
+        # Used by the IBM simulation modes (fake, noiseless, aer)
+        self.sampler = getattr(self.platform, "sampler", None)
+        self.sim_noise = getattr(self.platform, "sim_noise", None)
+        self.passmanager = getattr(self.platform, "passmanager", None)
+        # Circuits per execution call when running prepared circuits
+        # (None: all the circuits of a percent at once)
+        self.chunk_size = self.platform.default_chunk_size
 
     def _getEigenVectorGates(self, gate, eigenvalue):
         """
@@ -640,6 +597,7 @@ class BiRBTest(ABC):
 
         elif(self.sim_type == 'noiseless'):
 
+            from qiskit_aer import AerSimulator
             simulator = AerSimulator(
                 basis_gates=self.backend.configuration().basis_gates,
                 coupling_map=self.backend.configuration().coupling_map
@@ -949,40 +907,30 @@ class BiRBTest(ABC):
         })
         return subset
 
-    def _processBatchResults(self, results, paulis):
-        evs = []
-        for i, pub_result in enumerate(results):
-            # Forma robusta: juntar todos los registros y sacar counts
-            try:
-                counts_sim = pub_result.join_data().get_counts()
-            except Exception:
-                # Fallback por si usas una versión antigua
-                data_bin = pub_result.data
-                if hasattr(data_bin, "meas"):
-                    counts_sim = data_bin.meas.get_counts()
-                else:
-                    # Buscar cualquier atributo que tenga get_counts()
-                    counts_sim = None
-                    for name in dir(data_bin):
-                        if name.startswith("_"):
-                            continue
-                        attr = getattr(data_bin, name)
-                        if hasattr(attr, "get_counts"):
-                            counts_sim = attr.get_counts()
-                            break
-                    if counts_sim is None:
-                        raise RuntimeError("No se ha encontrado ningún registro clásico con get_counts() en DataBin")
+    def _expectationsFromCounts(self, counts_list, paulis):
+        """
+        Expected value of the final Pauli of each circuit.
 
+        Args:
+            counts_list (list[dict[str, int]]): Counts of each circuit, in
+                Qiskit bit order (clbit 0 rightmost)
+            paulis (list[Pauli]): Final Pauli of each circuit
+
+        Returns:
+            list[float]: Mean eigenvalue of each circuit
+        """
+        evs = []
+        for counts, pauli in zip(counts_list, paulis):
             mean = 0
             total_num_shots = 0
-            for bitstring, count in counts_sim.items():
-                mean += self._getEigenvalue(bitstring, paulis[i]) * count
+            for bitstring, count in counts.items():
+                mean += self._getEigenvalue(bitstring.replace(" ", ""), pauli) * count
                 total_num_shots += count
 
-            assert self.shots_per_circuit == total_num_shots, "Number of shots less than expected"
-            mean /= self.shots_per_circuit
-            evs.append(mean)
-
+            if total_num_shots != self.shots_per_circuit:
+                raise ValueError(f"A circuit returned {total_num_shots} shots instead of "
+                                 f"{self.shots_per_circuit}")
+            evs.append(mean / self.shots_per_circuit)
         return evs
 
     def prepareCircuits(self, file_prefix):
@@ -1296,38 +1244,9 @@ class BiRBTest(ABC):
 
     def _calibrationSnapshot(self):
         """
-        Current calibration of the backend, taken right before and right after
-        the execution.
-
-        For real devices the calibration is downloaded again from IBM, so that
-        a recalibration during the execution can be detected. Fake backends are
-        not refreshed (their calibration does not change during a run).
-
-        Returns:
-            dict | None: {"time": UTC ISO time, "last_update_date": str | None,
-                          "properties": BackendProperties | None,
-                          "target": Target}, or None if there is no backend
-                          (aer mode).
+        Current calibration of the processor (see Platform.calibration_snapshot).
         """
-        backend = getattr(self, "backend", None)
-        if backend is None:
-            return None
-
-        if self.sim_type == "real":
-            backend.refresh()
-
-        try:
-            properties = backend.properties()
-        except Exception:
-            properties = None
-
-        last_update = getattr(properties, "last_update_date", None)
-        return {
-            "time": datetime.now(timezone.utc).isoformat(),
-            "last_update_date": None if last_update is None else str(last_update),
-            "properties": properties,
-            "target": copy.deepcopy(backend.target),
-        }
+        return self.platform.calibration_snapshot()
 
     @staticmethod
     def _loadDepthFile(filepath):
@@ -1360,19 +1279,24 @@ class BiRBTest(ABC):
         """
         Runs the test for every depth.
 
-        On real devices all the circuits of all depths are sent together, in a
-        single job and in depth order (the same order as before, with all the
-        circuits of one depth followed by those of the next one). The
-        calibration of the backend is taken right before sending the job and
-        right after it finishes; both are kept in self.calibration_before and
-        self.calibration_after, and self.execution_info records the job, its
-        timestamps and whether the calibration changed in between. Every depth
-        is executed: there is no early stop for low results (points that cannot
-        be resolved are excluded in the analysis).
+        Prepared circuits (real devices, and every QMIO mode) are executed in
+        depth order: all the circuits of one depth followed by those of the
+        next one. By default they are sent all at once (one job); a platform
+        or the YAML may set a chunk size, and then they are sent in
+        consecutive chunks, keeping the same order. The counts of each chunk
+        are stored in <file_prefix>/execution_checkpoint.json as soon as they
+        arrive, so an interrupted execution is resumed by running the same
+        command again (see execution_checkpoint.py).
+
+        The calibration is taken right before the first chunk and right after
+        the last one (self.calibration_before / self.calibration_after), and
+        self.execution_info records the jobs, their timestamps and whether the
+        calibration changed. self.counts_per_depth keeps the counts of every
+        circuit. Every depth is executed: there is no early stop for low
+        results (points that cannot be resolved are excluded in the fit).
 
         Args:
-            file_prefix (str): Folder containing the transpiled circuits
-                               for 'real' execution.
+            file_prefix (str): Folder containing the transpiled circuits.
 
         Returns:
             results_per_depth (list[list[float]]): A list where each element
@@ -1384,6 +1308,8 @@ class BiRBTest(ABC):
 
         results_per_depth = []
         valid_depths = []
+        self.counts_per_depth = None
+        self.checkpoint = None
 
         console = Console()
         console.print("")
@@ -1402,12 +1328,13 @@ class BiRBTest(ABC):
             category=UserWarning,
         )
 
-        if (self.sim_type == "real"):
+        if self.platform.runs_prepared_circuits:
 
             # Load every depth before sending anything
             all_circuits = []
             all_paulis = []
             offsets = {}
+            depth_files = []
             for depth in self.depths:
                 filepath = file_prefix + f"/depth_{depth}.pk"
                 try:
@@ -1420,45 +1347,62 @@ class BiRBTest(ABC):
                 offsets[depth] = (len(all_circuits), len(all_circuits) + len(circuits))
                 all_circuits.extend(circuits)
                 all_paulis.extend(paulis)
+                depth_files.append(filepath)
 
-            self.calibration_before = self._calibrationSnapshot()
+            total = len(all_circuits)
+            metadata = {
+                "circuits_fingerprint": files_fingerprint(depth_files),
+                "platform": self.platform.name,
+                "backend": self.backend_name,
+                "sim_type": self.sim_type,
+                "shots_per_circuit": self.shots_per_circuit,
+                "depths": list(self.depths),
+                "circuits_per_depth": [offsets[d][1] - offsets[d][0] for d in self.depths],
+            }
+            checkpoint = ExecutionCheckpoint(file_prefix)
+            checkpoint.load_or_start(metadata)
+            self.checkpoint = checkpoint
 
-            session = None
-            if (self.execution_mode == "session"):
-                session = Session(self.backend)
-                self.sampler = SamplerV2(mode=session)
+            if checkpoint.resumed:
+                print(f"Resuming the execution in {checkpoint.path}: "
+                      f"{checkpoint.done}/{total} circuits already done")
+                self.calibration_before = checkpoint.load_calibration("before")
+            else:
+                self.calibration_before = self._calibrationSnapshot()
+                checkpoint.save_calibration("before", self.calibration_before)
 
+            chunk = self.chunk_size or total
             try:
-                print(f"Sending one job with {len(all_circuits)} circuits "
-                      f"({len(self.depths)} depths) and {self.shots_per_circuit} shots each")
-                submitted = datetime.now(timezone.utc).isoformat()
-                job = self.sampler.run(all_circuits, shots=self.shots_per_circuit)
-                job_id = job.job_id()
-                print(f"Job id: {job_id}")
-                results = job.result()
-                finished = datetime.now(timezone.utc).isoformat()
-                try:
-                    job_timestamps = {k: str(v) for k, v in job.metrics().get("timestamps", {}).items()}
-                except Exception:
-                    job_timestamps = None
+                while checkpoint.done < total:
+                    start = checkpoint.done
+                    stop = min(start + chunk, total)
+                    print(f"Sending circuits [{start}, {stop}) of {total} "
+                          f"({len(self.depths)} depths, {self.shots_per_circuit} shots each)")
+                    counts, job_record = self.platform.run(all_circuits[start:stop],
+                                                           self.shots_per_circuit)
+                    checkpoint.add_chunk(start, stop, counts, job_record)
             finally:
-                if session is not None:
-                    session.close()
+                self.platform.close()
 
-            self.calibration_after = self._calibrationSnapshot()
+            if checkpoint.state["status"] != "complete":
+                self.calibration_after = self._calibrationSnapshot()
+                checkpoint.save_calibration("after", self.calibration_after)
+                checkpoint.mark_complete()
+            else:
+                self.calibration_after = checkpoint.load_calibration("after")
 
-            pub_results = list(results)
+            all_counts = checkpoint.all_counts()
+            self.counts_per_depth = {}
             for depth in self.depths:
                 start, stop = offsets[depth]
-                depth_result = self._processBatchResults(pub_results[start:stop], all_paulis[start:stop])
+                self.counts_per_depth[depth] = all_counts[start:stop]
+                depth_result = self._expectationsFromCounts(all_counts[start:stop],
+                                                            all_paulis[start:stop])
                 results_per_depth.append(depth_result)
                 valid_depths.append(depth)
                 print(f"depth {depth}: mean {statistics.mean(depth_result):.4f}")
 
-            jobs = [{"job_id": job_id,
-                     "submitted_utc": submitted,
-                     "finished_utc": finished,
-                     "ibm_timestamps": job_timestamps}]
+            jobs = checkpoint.job_records()
 
         else:
             self.calibration_before = self._calibrationSnapshot()
@@ -1510,13 +1454,19 @@ class BiRBTest(ABC):
                   f"{before['last_update_date']} -> {after['last_update_date']}")
 
         self.execution_info = {
-            "mode": "single_job_depth_order" if self.sim_type == "real" else "simulation",
+            "platform": self.platform.name,
+            "mode": ("prepared_circuits_depth_order" if self.platform.runs_prepared_circuits
+                     else "simulation"),
             "depth_order": list(self.depths),
+            "chunk_size": self.chunk_size if self.platform.runs_prepared_circuits else None,
+            "resumed": None if self.checkpoint is None else self.checkpoint.resumed,
             "jobs": jobs,
             "calibration_before": None if before is None else
-                {"time_utc": before["time"], "last_update_date": before["last_update_date"]},
+                {"time_utc": before["time"], "last_update_date": before["last_update_date"],
+                 "source": before.get("source")},
             "calibration_after": None if after is None else
-                {"time_utc": after["time"], "last_update_date": after["last_update_date"]},
+                {"time_utc": after["time"], "last_update_date": after["last_update_date"],
+                 "source": after.get("source")},
             "calibration_changed": changed,
         }
 

@@ -163,6 +163,68 @@ of the Clifford Volume benchmark.
  
 
 
+### Workflow, platforms and options (PCRB)
+
+An experiment has two steps, both driven by the same YAML file:
+
+```bash
+python main.py transpile experiments_definition/<file>.yml   # binary search, qubit selection, circuits
+python main.py run experiments_definition/<file>.yml         # execution, fit and results
+```
+
+`transpile` writes, for every percent, `<circuits_path>/<name>/mu_<percent>/config.json`
+and `depth_<d>.pk`. Percents already prepared with the same settings are skipped,
+so an interrupted `transpile` can simply be run again. `run` executes the stored
+circuits; the counts are saved after every chunk of circuits in
+`mu_<percent>/execution_checkpoint.json`, so an interrupted `run` resumes where it
+stopped when the same command is run again. The output folder receives
+`results_*.json`, `counts_*.json` (counts of every circuit) and the calibration
+right before (`*_before.*`) and right after the execution. Every JSON file has a
+`format_version`. The `output_path` and `circuits_path` folders must exist.
+
+Keys of `config`:
+
+| Key | Meaning |
+|---|---|
+| `platform` | `ibm` (default) or `qmio` |
+| `user` | IBM account name (IBM only) |
+| `simulation_type` | IBM: `real`, `fake`, `noiseless`, `aer`; QMIO: `real` (QPU) or `fake` (FakeQmio) |
+| `execution_mode` | IBM only: `job` or `session` |
+| `output_path`, `circuits_path` | results and prepared circuits |
+| `chunk_size` | circuits per execution call (default: all at once on IBM, 100 on QMIO) |
+| `qmio_calibrations_path` | QMIO calibration folder (default `$QMIO_CALIBRATIONS`) |
+
+Optional keys of `params`: `layer_rounding` (`floor`, default, or `ceil`),
+`reference_tries` and `calibration_layers` (sizes of the binary search, 5000),
+`same_layout_for_all_percents` (default `true`: every percent of an experiment
+runs on the qubits selected for the first one) and `layout` (list of physical
+qubits to use instead of selecting them).
+
+#### QMIO (CESGA)
+
+The QMIO platform uses `qmiotools` (`QmioBackend` for the QPU, `FakeQmio` for a
+noisy simulation with the same calibration). From `CV_and_birb_benchmark`:
+
+```bash
+sbatch qmio/submit_check.sh                        # environment, calibration, bit order on the QPU
+sbatch qmio/submit_transpile.sh experiments_definition/qmio_example.yml
+sbatch qmio/submit_check.sh transpiled_circuits/qmio_7q/mu_0.01   # optional: a few prepared circuits
+sbatch qmio/submit_run.sh experiments_definition/qmio_example.yml # repeat if it reaches the time limit
+```
+
+Transpile and run with the same Qiskit version (pickled circuits are not
+portable across versions), i.e. both inside the QMIO modules (`qmio/modules.sh`).
+
+### Tests
+
+The tests run offline (fake IBM backends with a mock sampler; FakeQmio with
+synthetic calibration files when `qmiotools` is installed) and use only the
+standard library `unittest`. From `CV_and_birb_benchmark`:
+
+```bash
+python -W ignore -m unittest discover -s tests
+```
+
 ### Structure 
 The code and the results of this benchmark is inside the folder `CV_and_birb_bechmark`
 .This folder contains a project designed to execute the BiRB and Clifford

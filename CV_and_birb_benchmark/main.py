@@ -8,6 +8,35 @@ from datetime import datetime
 
 from utils.utils import *
 
+def readPlatformConfig(config):
+    """
+    Platform settings of the 'config' section of an experiment definition.
+
+    Keys:
+        platform (str): "ibm" (default) or "qmio"
+        qmio_calibrations_path (str): QMIO only, folder of the calibration
+            files (default: the one of qmiotools)
+        chunk_size (int): Circuits per execution call; the progress is saved
+            after every chunk (default: the platform default; IBM sends all
+            the circuits of a percent in one job)
+
+    Returns:
+        tuple: (platform, platform_options, chunk_size)
+    """
+    platform = config.get("platform", "ibm")
+    if platform not in ("ibm", "qmio"):
+        raise ValueError(f"'config.platform' must be 'ibm' or 'qmio', got {platform!r}")
+
+    platform_options = {}
+    if platform == "qmio" and config.get("qmio_calibrations_path") is not None:
+        platform_options["calibrations_path"] = config["qmio_calibrations_path"]
+
+    chunk_size = config.get("chunk_size")
+    if chunk_size is not None and not (isinstance(chunk_size, int) and chunk_size > 0):
+        raise ValueError("'config.chunk_size' must be a positive integer")
+
+    return platform, platform_options, chunk_size
+
 def loadAndRunExperiments(file):
     """
     Open a file with some experiments definition and execute each of the experiments  
@@ -59,10 +88,22 @@ def loadAndRunExperiments(file):
             if key in params and not (isinstance(params[key], int) and params[key] > 1):
                 raise ValueError(f"[{name}] '{key}' must be an integer greater than 1")
 
+        layout = params.get("layout")
+        if layout is not None and not (isinstance(layout, list) and len(layout) == params.get("qubits")
+                                       and all(isinstance(q, int) for q in layout)):
+            raise ValueError(f"[{name}] 'layout' must be a list of {params.get('qubits')} integers")
+
+        if not isinstance(params.get("same_layout_for_all_percents", True), bool):
+            raise ValueError(f"[{name}] 'same_layout_for_all_percents' must be true or false")
+
 
     # General config 
     config = data["config"]
-    user = config["user"]
+    platform, platform_options, chunk_size = readPlatformConfig(config)
+    # IBM account name (not used on QMIO)
+    user = config.get("user")
+    if platform == "ibm" and user is None:
+        raise ValueError("'config.user' (IBM account name) is required for platform 'ibm'")
     simulation_type = config["simulation_type"]
 
     #if simulation_type == "real":
@@ -140,7 +181,10 @@ def loadAndRunExperiments(file):
                       circuits_per_depth=params['circuits_per_depth'],
                       shots_per_circuit=params['shots_per_circuit'],
                       percents=params['percents'],
-                      show=False)
+                      show=False,
+                      platform=platform,
+                      platform_options=platform_options,
+                      chunk_size=chunk_size)
 
 def loadAndPrepareExperiments(file):
     """
@@ -190,10 +234,22 @@ def loadAndPrepareExperiments(file):
             if key in params and not (isinstance(params[key], int) and params[key] > 1):
                 raise ValueError(f"[{name}] '{key}' must be an integer greater than 1")
 
+        layout = params.get("layout")
+        if layout is not None and not (isinstance(layout, list) and len(layout) == params.get("qubits")
+                                       and all(isinstance(q, int) for q in layout)):
+            raise ValueError(f"[{name}] 'layout' must be a list of {params.get('qubits')} integers")
+
+        if not isinstance(params.get("same_layout_for_all_percents", True), bool):
+            raise ValueError(f"[{name}] 'same_layout_for_all_percents' must be true or false")
+
 
     # General config 
     config = data["config"]
-    user = config["user"]
+    platform, platform_options, chunk_size = readPlatformConfig(config)
+    # IBM account name (not used on QMIO)
+    user = config.get("user")
+    if platform == "ibm" and user is None:
+        raise ValueError("'config.user' (IBM account name) is required for platform 'ibm'")
     simulation_type = config["simulation_type"]
 
     execution_mode = config.get("execution_mode")
@@ -266,7 +322,11 @@ def loadAndPrepareExperiments(file):
                           percents=params['percents'],
                           layer_rounding=params.get('layer_rounding', 'floor'),
                           reference_tries=params.get('reference_tries', 5000),
-                          calibration_layers=params.get('calibration_layers', 5000))
+                          calibration_layers=params.get('calibration_layers', 5000),
+                          layout=params.get('layout'),
+                          same_layout_for_all_percents=params.get('same_layout_for_all_percents', True),
+                          platform=platform,
+                          platform_options=platform_options)
 
 def readAndPlotExperiment(file, datetime):
     """
