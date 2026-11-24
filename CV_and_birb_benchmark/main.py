@@ -49,6 +49,9 @@ def loadAndRunExperiments(file):
         if not (isinstance(percents, list) and all(isinstance(p, float) for p in percents)):
             raise ValueError(f"[{name}] 'percents' must be a list of floats")
 
+        if len(set(percents)) != len(percents):
+            raise ValueError(f"[{name}] 'percents' must not contain repeated values")
+
         if params.get("layer_rounding", "floor") not in ("ceil", "floor"):
             raise ValueError(f"[{name}] 'layer_rounding' must be 'ceil' or 'floor'")
 
@@ -176,6 +179,9 @@ def loadAndPrepareExperiments(file):
         percents = params.get("percents")
         if not (isinstance(percents, list) and all(isinstance(p, float) for p in percents)):
             raise ValueError(f"[{name}] 'percents' must be a list of floats")
+
+        if len(set(percents)) != len(percents):
+            raise ValueError(f"[{name}] 'percents' must not contain repeated values")
 
         if params.get("layer_rounding", "floor") not in ("ceil", "floor"):
             raise ValueError(f"[{name}] 'layer_rounding' must be 'ceil' or 'floor'")

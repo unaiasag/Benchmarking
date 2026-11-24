@@ -15,6 +15,57 @@ from datetime import datetime
 
 from birb_test import BiRBTestCP
 
+
+def percentFolder(experiment_folder, percent):
+    """
+        Folder of the circuits of one percent inside the folder of an experiment.
+
+        Every percent of an experiment gets its own subfolder, so that several
+        percents in the same YAML do not overwrite each other's config.json and
+        depth_*.pk files. The name uses repr(percent) so that it is exact.
+
+        Args:
+            experiment_folder (string): Folder of the experiment
+
+            percent (float): Percent of the circuit
+
+        Returns:
+            string: Path of the subfolder of this percent
+    """
+    return os.path.join(experiment_folder, f"mu_{percent!r}")
+
+
+def resolvePercentFolder(experiment_folder, percent):
+    """
+        Folder with the circuits of one percent, for running an experiment.
+
+        Experiments prepared before percents had their own subfolder keep
+        config.json and depth_*.pk directly in the experiment folder. They are
+        still accepted when the subfolder does not exist; BiRBTestCP.run then
+        checks that the stored percent is the requested one (with several
+        percents, only the last one prepared survived in that folder).
+
+        Args:
+            experiment_folder (string): Folder of the experiment
+
+            percent (float): Percent of the circuit
+
+        Returns:
+            string: Path of the folder with config.json and depth_*.pk
+    """
+    folder = percentFolder(experiment_folder, percent)
+    if os.path.isfile(os.path.join(folder, "config.json")):
+        return folder
+
+    if os.path.isfile(os.path.join(experiment_folder, "config.json")):
+        print(f"[yellow]No folder {folder}: using the circuits stored directly in "
+              f"{experiment_folder} (experiment prepared with the old folder layout)[/yellow]")
+        return experiment_folder
+
+    raise FileNotFoundError(f"No prepared circuits for percent={percent!r}: neither "
+                            f"{folder}/config.json nor {experiment_folder}/config.json exists. "
+                            f"Run 'python main.py transpile' first.")
+
 def plotMultipleBiRBTests(results_per_percent, 
                           backend_name, 
                           qubits, 
@@ -246,7 +297,9 @@ def runExperiment(user, sim_type, execution_mode, circuits_folder, output_folder
                 - "job": One job per depth
                 - "session": One job per depth and one session per percent
             
-            circuits_folder (string): Path to the folder with the transpiled circuits
+            circuits_folder (string): Path to the folder of the experiment, with
+                one subfolder of transpiled circuits per percent (see
+                resolvePercentFolder for experiments prepared before that)
 
             output_folder (string): Path to the folder to store the data
 
@@ -307,8 +360,8 @@ def runExperiment(user, sim_type, execution_mode, circuits_folder, output_folder
                        shots_per_circuit, 
                        percent)
 
-        #file_prefix = os.path.join(circuits_folder, f"{int(percent*100)}percent")
-        file_prefix = circuits_folder
+        # Each percent has its own subfolder (old experiments: the experiment folder)
+        file_prefix = resolvePercentFolder(circuits_folder, percent)
 
         results, valid_depths = t.run(file_prefix=file_prefix)
 
@@ -333,9 +386,9 @@ def runExperiment(user, sim_type, execution_mode, circuits_folder, output_folder
                                     mean_infidelity, 
                                     mean_per_depth))
         
-        for filename in os.listdir(circuits_folder):
+        for filename in os.listdir(file_prefix):
             if filename.startswith("depth") and filename.endswith(".pk"):
-                filepath = os.path.join(circuits_folder, filename)
+                filepath = os.path.join(file_prefix, filename)
                 with open(filepath, "rb") as f:
                     _, _, _, circuits, _ = pickle.load(f)
                 layouts.append(circuits[0].layout.final_index_layout())
@@ -424,7 +477,9 @@ def prepareExperiment(user, sim_type, execution_mode, output_folder, backend, qu
                 - "job": One job per depth
                 - "session": One job per depth and one session per percent
 
-            output_folder (string): Path to the folder to store the circuits
+            output_folder (string): Path to the folder of the experiment; the
+                circuits of each percent are stored in its subfolder
+                percentFolder(output_folder, percent)
 
             backend (string): Name of the IBM quantum backend (real or simulated) to run the tests on.
 
@@ -453,8 +508,10 @@ def prepareExperiment(user, sim_type, execution_mode, output_folder, backend, qu
     
     for percent in percents:
 
-        #file_prefix = os.path.join(output_folder, f"{int(percent*100)}percent")
-        file_prefix = output_folder
+        # Each percent has its own subfolder, so that percents do not overwrite
+        # each other's config.json and depth_*.pk
+        file_prefix = percentFolder(output_folder, percent)
+        os.makedirs(file_prefix, exist_ok=True)
 
         console = Console()
         panel = Panel(

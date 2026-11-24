@@ -628,5 +628,13 @@ class BiRBTestCP(BiRBTest):
         except Exception as e:
             print(f"Error loading file {config_path}: {e}")
             sys.exit(1)
+
+        # The circuits must have been prepared for the requested percent (in
+        # the old folder layout, several percents overwrote the same folder)
+        stored_percent = data.get("percent")
+        if stored_percent is not None and not math.isclose(stored_percent, self.percent,
+                                                           rel_tol=1e-12, abs_tol=0.0):
+            raise ValueError(f"The circuits in {file_prefix} were prepared for "
+                             f"percent={stored_percent!r}, not for percent={self.percent!r}.")
         return super().run(eps,file_prefix)
 
