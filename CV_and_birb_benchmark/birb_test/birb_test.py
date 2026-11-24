@@ -1,3 +1,4 @@
+import copy
 import math
 import os
 import pickle
@@ -6,6 +7,7 @@ import random
 import sys
 import statistics
 import time
+from datetime import datetime, timezone
 from abc import ABC, abstractmethod
 
 from qiskit import QuantumCircuit, transpile
@@ -267,6 +269,11 @@ class BiRBTest(ABC):
         self.layout_selection = None
         # Circuits used to score each candidate layout
         self.layout_scoring_circuits = 10
+        # Calibration taken right before and right after the execution, and
+        # details of the execution (jobs, timestamps); filled by run()
+        self.calibration_before = None
+        self.calibration_after = None
+        self.execution_info = None
 
         service = QiskitRuntimeService(name=account_name)
 
@@ -1277,17 +1284,84 @@ class BiRBTest(ABC):
 
         print("\nDone.\n")
 
-    def run(self, eps=1e-4, file_prefix=""):
+    def _calibrationSnapshot(self):
+        """
+        Current calibration of the backend, taken right before and right after
+        the execution.
+
+        For real devices the calibration is downloaded again from IBM, so that
+        a recalibration during the execution can be detected. Fake backends are
+        not refreshed (their calibration does not change during a run).
+
+        Returns:
+            dict | None: {"time": UTC ISO time, "last_update_date": str | None,
+                          "properties": BackendProperties | None,
+                          "target": Target}, or None if there is no backend
+                          (aer mode).
+        """
+        backend = getattr(self, "backend", None)
+        if backend is None:
+            return None
+
+        if self.sim_type == "real":
+            backend.refresh()
+
+        try:
+            properties = backend.properties()
+        except Exception:
+            properties = None
+
+        last_update = getattr(properties, "last_update_date", None)
+        return {
+            "time": datetime.now(timezone.utc).isoformat(),
+            "last_update_date": None if last_update is None else str(last_update),
+            "properties": properties,
+            "target": copy.deepcopy(backend.target),
+        }
+
+    @staticmethod
+    def _loadDepthFile(filepath):
+        """
+        Load the circuits and the final Paulis stored for one depth.
+
+        Accepts the current format (initial_paulis, stabilizer_circuits,
+        cliffords_lists, transpiled_circuits, final_paulis) and the old
+        (circuits, paulis) one.
+
+        Returns:
+            tuple: (circuits, paulis)
+        """
+        with open(filepath, "rb") as f:
+            data = pickle.load(f)
+
+        def is_circuit_list(obj):
+            return isinstance(obj, list) and (len(obj) == 0 or isinstance(obj[0], QuantumCircuit))
+
+        if isinstance(data, tuple) and len(data) == 2 and is_circuit_list(data[0]):
+            circuits, paulis = data
+        elif isinstance(data, tuple) and len(data) == 5:
+            _, _, _, circuits, paulis = data
+        else:
+            raise ValueError(f"Unexpected pickle format in {filepath}: {type(data)}")
+        return circuits, paulis
+
+    def run(self, file_prefix=""):
 
         """
-        Runs the test using the provided data. If the results fall below the specified
-        threshold, further execution is stopped.
+        Runs the test for every depth.
+
+        On real devices all the circuits of all depths are sent together, in a
+        single job and in depth order (the same order as before, with all the
+        circuits of one depth followed by those of the next one). The
+        calibration of the backend is taken right before sending the job and
+        right after it finishes; both are kept in self.calibration_before and
+        self.calibration_after, and self.execution_info records the job, its
+        timestamps and whether the calibration changed in between. Every depth
+        is executed: there is no early stop for low results (points that cannot
+        be resolved are excluded in the analysis).
 
         Args:
-            eps (float): Tolerance threshold. If the result of an execution is
-                         less than this value, no additional depths are tested.
-            
-            file_prefix (str): Folder containing the transpiled circuits 
+            file_prefix (str): Folder containing the transpiled circuits
                                for 'real' execution.
 
         Returns:
@@ -1295,8 +1369,7 @@ class BiRBTest(ABC):
                                                    contains the results for a
                                                    specific depth.
 
-            valid_depths (list[int]): A list of depths for which the test was
-                                     actually executed.
+            valid_depths (list[int]): The depths that were executed (all).
         """
 
         results_per_depth = []
@@ -1304,7 +1377,6 @@ class BiRBTest(ABC):
 
         console = Console()
         console.print("")
-
         panel = Panel(
             Align.center("[bold]🚀 Running Clifford circuits for "
                          "different depths[/bold]"),
@@ -1313,86 +1385,90 @@ class BiRBTest(ABC):
         )
         console.print(Align.center(panel))
 
-        with Progress(
-            TextColumn("[bold green]{task.fields[title]}"),
-            BarColumn(),
-            TextColumn("({task.completed}/{task.total})"),
-            TextColumn("{task.fields[result]}"),
-            TimeElapsedColumn(),
-            transient=False
-        ) as progress:
-            overall_task = progress.add_task("", 
-                                             total=len(self.depths),
-                                             title="Total depths", 
-                                             result="")
-            
-            if (self.sim_type == "real"):
+        import warnings
+        warnings.filterwarnings(
+            "ignore",
+            message=".*has no output classical registers so the result will be empty.*",
+            category=UserWarning,
+        )
+
+        if (self.sim_type == "real"):
+
+            # Load every depth before sending anything
+            all_circuits = []
+            all_paulis = []
+            offsets = {}
+            for depth in self.depths:
+                filepath = file_prefix + f"/depth_{depth}.pk"
+                try:
+                    circuits, paulis = self._loadDepthFile(filepath)
+                except Exception as e:
+                    print(f"Error loading file {filepath}: {e}")
+                    sys.exit(1)
+                if len(circuits) != len(paulis):
+                    raise ValueError(f"{filepath}: {len(circuits)} circuits but {len(paulis)} Paulis")
+                offsets[depth] = (len(all_circuits), len(all_circuits) + len(circuits))
+                all_circuits.extend(circuits)
+                all_paulis.extend(paulis)
+
+            self.calibration_before = self._calibrationSnapshot()
+
+            session = None
+            if (self.execution_mode == "session"):
+                session = Session(self.backend)
+                self.sampler = SamplerV2(mode=session)
+
+            try:
+                print(f"Sending one job with {len(all_circuits)} circuits "
+                      f"({len(self.depths)} depths) and {self.shots_per_circuit} shots each")
+                submitted = datetime.now(timezone.utc).isoformat()
+                job = self.sampler.run(all_circuits, shots=self.shots_per_circuit)
+                job_id = job.job_id()
+                print(f"Job id: {job_id}")
+                results = job.result()
+                finished = datetime.now(timezone.utc).isoformat()
+                try:
+                    job_timestamps = {k: str(v) for k, v in job.metrics().get("timestamps", {}).items()}
+                except Exception:
+                    job_timestamps = None
+            finally:
+                if session is not None:
+                    session.close()
+
+            self.calibration_after = self._calibrationSnapshot()
+
+            pub_results = list(results)
+            for depth in self.depths:
+                start, stop = offsets[depth]
+                depth_result = self._processBatchResults(pub_results[start:stop], all_paulis[start:stop])
+                results_per_depth.append(depth_result)
+                valid_depths.append(depth)
+                print(f"depth {depth}: mean {statistics.mean(depth_result):.4f}")
+
+            jobs = [{"job_id": job_id,
+                     "submitted_utc": submitted,
+                     "finished_utc": finished,
+                     "ibm_timestamps": job_timestamps}]
+
+        else:
+            self.calibration_before = self._calibrationSnapshot()
+
+            with Progress(
+                TextColumn("[bold green]{task.fields[title]}"),
+                BarColumn(),
+                TextColumn("({task.completed}/{task.total})"),
+                TextColumn("{task.fields[result]}"),
+                TimeElapsedColumn(),
+                transient=False
+            ) as progress:
+
+                overall_task = progress.add_task("",
+                                                 total=len(self.depths),
+                                                 title="Total depths",
+                                                 result="")
 
                 for depth in self.depths:
 
-                    if (self.execution_mode == "session"):
-                        session = Session(self.backend)
-                        self.sampler = SamplerV2(mode=session)
-                    
-                    filepath = file_prefix + f"/depth_{depth}.pk"
-                    try:
-                        with open(filepath, "rb") as f:
-                            data = pickle.load(f)
-
-                        def is_circuit_list(obj):
-                            return isinstance(obj, list) and (len(obj) == 0 or isinstance(obj[0], QuantumCircuit))
-
-                        # Soportar los dos formatos:
-                        if isinstance(data, tuple) and len(data) == 2 and is_circuit_list(data[0]):
-                            # Formato viejo: (circuits, paulis)
-                            circuits, paulis = data
-
-                        elif isinstance(data, tuple) and len(data) == 5:
-                            # Formato nuevo: (initial_paulis, estabilizer_circuits, cliffords_lists, transpiled_circuits, final_paulis)
-                            initial_paulis, estabilizer_circuits, cliffords_lists, circuits, final_paulis = data
-                            paulis = final_paulis
-
-                        else:
-                            raise ValueError(f"Formato de pickle inesperado en {filepath}: {type(data)}, len={len(data)}")
-
-                        # Opcionalmente re-transpilar (aunque ya son transpiled_circuits)
-                        #circuits = transpile(
-                        #    circuits,
-                        #    backend=self.backend,
-                        #    optimization_level=1,
-                        #)
-
-
-                    except Exception as e:
-                        if (self.execution_mode == "session"): session.close()
-                        print(f"Error loading file {filepath}: {e}")
-                        print("Session closed")
-                        sys.exit(1)
-                    import warnings
-
-                    # Silenciar solo este tipo de UserWarning de qiskit_ibm_runtime
-                    warnings.filterwarnings(
-                        "ignore",
-                        message=".*has no output classical registers so the result will be empty.*",
-                        category=UserWarning,
-                    )
-
-                    results = self.sampler.run(circuits, shots=self.shots_per_circuit).result()
-                    depth_result = self._processBatchResults(results, paulis)
-                    results_per_depth.append(depth_result)
-                    valid_depths.append(depth)
-                    progress.update(overall_task, advance=1)
-                    print(depth_result)
-
-                    # If it is so low depth we not continue
-                    if(statistics.mean(depth_result) < eps):
-                        if (self.execution_mode == "session"): session.close()
-                        break
-
-                    if (self.execution_mode == "session"): session.close()
-                                      
-            else:
-                for depth in self.depths:
                     circuit_task = progress.add_task(f"{depth}",
                                                     total=self.circuits_per_depth,
                                                     title=f"Circuits of depth {depth}",
@@ -1412,10 +1488,27 @@ class BiRBTest(ABC):
                     progress.update(overall_task, advance=1)
                     progress.remove_task(circuit_task)
 
-                    # If it is so low depth we not continue
-                    if(statistics.mean(depth_result) < eps):
-                        break
+            self.calibration_after = self._calibrationSnapshot()
+            jobs = []
 
+        before = self.calibration_before
+        after = self.calibration_after
+        changed = (None if before is None or after is None
+                   else before["last_update_date"] != after["last_update_date"])
+        if changed:
+            print(f"[WARNING] The calibration of the backend changed during the execution: "
+                  f"{before['last_update_date']} -> {after['last_update_date']}")
+
+        self.execution_info = {
+            "mode": "single_job_depth_order" if self.sim_type == "real" else "simulation",
+            "depth_order": list(self.depths),
+            "jobs": jobs,
+            "calibration_before": None if before is None else
+                {"time_utc": before["time"], "last_update_date": before["last_update_date"]},
+            "calibration_after": None if after is None else
+                {"time_utc": after["time"], "last_update_date": after["last_update_date"]},
+            "calibration_changed": changed,
+        }
 
         return results_per_depth, valid_depths
 

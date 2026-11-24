@@ -339,6 +339,12 @@ def runExperiment(user, sim_type, execution_mode, circuits_folder, output_folder
     # per depth, for each percent (None for circuits prepared with older code)
     measured_2q_per_depth_per_percent = []
 
+    # Jobs, timestamps and calibration dates of the execution of each percent
+    execution_per_percent = []
+    # Calibration right before the first execution and right after the last one
+    calibration_start = None
+    calibration_end = None
+
     for percent in percents:
 
         console = Console()
@@ -369,6 +375,10 @@ def runExperiment(user, sim_type, execution_mode, circuits_folder, output_folder
         quantity_2q_gates_per_percent.append(t.get2qQuantity())
         adapted_percent_per_percent.append(t.getAdaptedPercent())
         measured_2q_per_depth_per_percent.append(t.getMeasured2qPerDepth())
+        execution_per_percent.append(t.execution_info)
+        if calibration_start is None:
+            calibration_start = t.calibration_before
+        calibration_end = t.calibration_after
 
         (
             A_fit,
@@ -402,10 +412,25 @@ def runExperiment(user, sim_type, execution_mode, circuits_folder, output_folder
     file_name_results = f"results_{backend}_{qubits}q_{start_date_str}.json"
     file_name_qubit_properties = f"qubit_properties_{backend}_{qubits}q_{start_date_str}.json"
     file_name_target = f"qubit_properties_{backend}_{qubits}q_{start_date_str}.pkl"
+    # Calibration right before the execution (the files above keep the
+    # calibration at the end, as in older experiments)
+    file_name_qubit_properties_before = f"qubit_properties_{backend}_{qubits}q_{start_date_str}_before.json"
+    file_name_target_before = f"qubit_properties_{backend}_{qubits}q_{start_date_str}_before.pkl"
     os.makedirs(output_folder, exist_ok=True)
     filepath_results = os.path.join(output_folder, file_name_results)
-    filepath_qubit_properties = os.path.join(output_folder, file_name_qubit_properties)
-    filepath_target = os.path.join(output_folder, file_name_target)
+
+    calibration_dates = {
+        "start": None if calibration_start is None else
+            {"time_utc": calibration_start["time"], "last_update_date": calibration_start["last_update_date"]},
+        "end": None if calibration_end is None else
+            {"time_utc": calibration_end["time"], "last_update_date": calibration_end["last_update_date"]},
+    }
+    calibration_dates["changed"] = (None if calibration_start is None or calibration_end is None else
+        calibration_start["last_update_date"] != calibration_end["last_update_date"])
+    if calibration_dates["changed"]:
+        print(f"[bold red]WARNING: the calibration changed during the experiment: "
+              f"{calibration_dates['start']['last_update_date']} -> "
+              f"{calibration_dates['end']['last_update_date']}[/bold red]")
 
     saveData(results_per_percent,
              backend,
@@ -416,30 +441,22 @@ def runExperiment(user, sim_type, execution_mode, circuits_folder, output_folder
              quantity_2q_gates_per_percent,
              adapted_percent_per_percent,
              filepath_results,
-             measured_2q_per_depth_per_percent)
-    
-    qubit_properties = t.backend.properties()
-    qubit_properties_list = []
-    for i in layout_qubits:
-        qubit_property_dict = {}
-        qubit_property_dict["number"] = i
-        qubit_property_dict["T1"] = qubit_properties.qubit_property(i).get("T1", [None])[0]
-        qubit_property_dict["T2"] = qubit_properties.qubit_property(i).get("T2", [None])[0]
-        qubit_property_dict["frequency"] = qubit_properties.qubit_property(i).get("frequency", [None])[0]
-        qubit_property_dict["anharmonicity"] = qubit_properties.qubit_property(i).get("anharmonicity", [None])[0]
-        qubit_property_dict["readout_error"] = qubit_properties.qubit_property(i).get("readout_error", [None])[0]
-        qubit_property_dict["prob_meas0_prep1"] = qubit_properties.qubit_property(i).get("prob_meas0_prep1", [None])[0]
-        qubit_property_dict["prob_meas1_prep0"] = qubit_properties.qubit_property(i).get("prob_meas1_prep0", [None])[0]
-        qubit_property_dict["readout_length"] = qubit_properties.qubit_property(i).get("readout_length", [None])[0]
-        qubit_properties_list.append(qubit_property_dict)
-    target = t.backend.target
-    
-    saveCalibration(backend,
-                    qubits,
-                    qubit_properties_list,
-                    target,
-                    filepath_qubit_properties,
-                    filepath_target)
+             measured_2q_per_depth_per_percent,
+             execution_per_percent,
+             calibration_dates)
+
+    for snapshot, name_json, name_pkl in ((calibration_end, file_name_qubit_properties, file_name_target),
+                                          (calibration_start, file_name_qubit_properties_before, file_name_target_before)):
+        if snapshot is None:
+            continue
+        saveCalibration(backend,
+                        qubits,
+                        qubitPropertiesList(snapshot["properties"], layout_qubits),
+                        snapshot["target"],
+                        os.path.join(output_folder, name_json),
+                        os.path.join(output_folder, name_pkl),
+                        time_utc=snapshot["time"],
+                        last_update_date=snapshot["last_update_date"])
 
     plotMultipleBiRBTests(results_per_percent,
                           backend,
@@ -654,6 +671,30 @@ def plotCliffordVolume(results_per_percent, backend_name, qubits, file_name,
     if(show):
         plt.show()
 
+def qubitPropertiesList(qubit_properties, layout_qubits):
+    """
+        Calibration of the qubits of the layout, as a list of dictionaries.
+
+        Args:
+            qubit_properties (BackendProperties | None): Properties of the backend
+
+            layout_qubits (list[int]): Physical qubits used by the experiment
+
+        Returns:
+            list[dict]: One dictionary per qubit (empty if there are no properties)
+    """
+    if qubit_properties is None:
+        return []
+    keys = ("T1", "T2", "frequency", "anharmonicity", "readout_error",
+            "prob_meas0_prep1", "prob_meas1_prep0", "readout_length")
+    qubit_properties_list = []
+    for i in layout_qubits:
+        qubit_property_dict = {"number": i}
+        for key in keys:
+            qubit_property_dict[key] = qubit_properties.qubit_property(i).get(key, [None])[0]
+        qubit_properties_list.append(qubit_property_dict)
+    return qubit_properties_list
+
 def saveData(results_per_percent, 
              backend_name, 
              qubits, 
@@ -663,7 +704,9 @@ def saveData(results_per_percent,
              quantity_2q_gates_per_percent,
              adapted_percent_per_percent,
              file_name,
-             measured_2q_per_depth_per_percent=None):
+             measured_2q_per_depth_per_percent=None,
+             execution_per_percent=None,
+             calibration_dates=None):
     """
     Save the data of an experiment in a json file
 
@@ -690,6 +733,13 @@ def saveData(results_per_percent,
             percent, two-qubit gate count and depth per layer measured on the
             executed circuits, keyed by depth (None if not available)
 
+        execution_per_percent (list[dict | None]): For each percent, the job
+            ids, timestamps and calibration dates of its execution
+
+        calibration_dates (dict | None): Calibration dates right before the
+            first execution and right after the last one, and whether they
+            differ
+
     """
 
     # We just need to store percent, results, and valid_depths
@@ -704,6 +754,8 @@ def saveData(results_per_percent,
         "quantity_2q_gates_per_percent": quantity_2q_gates_per_percent,
         "adapted_percent_per_percent": adapted_percent_per_percent,
         "measured_2q_per_depth_per_percent": measured_2q_per_depth_per_percent,
+        "execution_per_percent": execution_per_percent,
+        "calibration_dates": calibration_dates,
         "results_saved": results_to_save,
     }
 
@@ -718,7 +770,9 @@ def saveCalibration(backend_name,
                     qubit_properties_list,
                     target,
                     filename_qubit_properties,
-                    filename_target):
+                    filename_target,
+                    time_utc=None,
+                    last_update_date=None):
     """
     Save the data of an experiment in a json file
 
@@ -731,12 +785,18 @@ def saveCalibration(backend_name,
 
         target (object): qiskit object containing the calibration of connections among qubits.
 
+        time_utc (str | None): When the calibration was taken (UTC, ISO format)
+
+        last_update_date (str | None): Date of the calibration reported by the backend
+
     """
 
     
     data = {
         "backend_name": backend_name,
         "qubits": qubits,
+        "time_utc": time_utc,
+        "last_update_date": last_update_date,
         "qubit_properties_list": qubit_properties_list,
     }
 

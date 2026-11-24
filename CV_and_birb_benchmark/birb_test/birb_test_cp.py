@@ -607,7 +607,7 @@ class BiRBTestCP(BiRBTest):
             json.dump(datos, f, indent=4, ensure_ascii=False)
 
     @override
-    def run(self, eps=1e-4, file_prefix=""):
+    def run(self, file_prefix=""):
 
         config_path = file_prefix + f"/config.json"
 
@@ -636,5 +636,5 @@ class BiRBTestCP(BiRBTest):
                                                            rel_tol=1e-12, abs_tol=0.0):
             raise ValueError(f"The circuits in {file_prefix} were prepared for "
                              f"percent={stored_percent!r}, not for percent={self.percent!r}.")
-        return super().run(eps,file_prefix)
+        return super().run(file_prefix)
 
