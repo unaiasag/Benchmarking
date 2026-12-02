@@ -1,0 +1,39 @@
+# Health check of qubit 19 (2026-11-28). In the 10q pilot (27-11 night) and
+# the full 10q run (28-11 10:04), circuits with a non-identity Pauli on qubit
+# 19 gave no signal (0.003 +- 0.001 against 0.064 with identity on 19), even
+# without any ECR on 19, while its readout references stayed normal; in the 7q
+# run (27-11 13:42) it was fine. Two short experiments in one job (~7 min):
+#  1. qmio_q19_check_10q: the 10q layout and mu of the full run, depths
+#     [1, 2, 4], 300 x 300. Comparing circuits with and without a Pauli on 19
+#     tells whether it recovered (healthy: ratio ~0.5-0.7; broken: ~0.04;
+#     resolution ~9 sigma).
+#  2. qmio_q19_check_1q: 1q PCRB on qubit 19 alone (A and r of the qubit
+#     with its neighbours idle). Healthy alone but dead in 10q would point to
+#     crosstalk from the neighbours' drives.
+# Transpiled with the calibration of 27-11 (no files on weekends).
+config:
+  platform: "qmio"
+  simulation_type: "real"
+  output_path: "experiments_results"
+  circuits_path: "transpiled_circuits"
+  chunk_size: 100
+
+experiments:
+  - name: qmio_q19_check_10q
+    params:
+      backend: "qmio"
+      qubits: 10
+      layout: [15, 19, 20, 21, 22, 23, 24, 29, 30, 31]
+      depths: [1, 2, 4]
+      circuits_per_depth: 300
+      shots_per_circuit: 300
+      percents: [0.004]
+  - name: qmio_q19_check_1q
+    params:
+      backend: "qmio"
+      qubits: 1
+      layout: [19]
+      depths: [2, 35, 70, 100]
+      circuits_per_depth: 100
+      shots_per_circuit: 100
+      percents: [1.0]

@@ -1,0 +1,38 @@
+# PCRB on QMIO: 10 qubits, pilot with two mu in one job (same qubits, same
+# conditions). 15 qubits are SPAM-limited (pilot of 2026-11-27: no signal,
+# A < 0.0012), and 10 is the largest N whose amplitude allows a precise r:
+# A ~ 0.033 predicted from the readout references (readout + preparation
+# model calibrated on 7q). Layout: the best connected 10-qubit set, the tree
+# 15-19-20-21-24-30, 30-29, 30-31-23-22. Qubit 31 has no SX fidelity in the
+# calibration (filled with the median by the code). Without 31, no connected
+# set of 10 qubits avoids qubit 12 (lambda = 0.36).
+# FakeQmio (calibration 27-11, 50 x 1000): mu = 0.004 / 0.006 / 0.009 give
+# 0.67 / 1.07 / 1.37 ECR per layer in the single-layer reference (mu~ =
+# 0.0165-0.0171, about one DAG layer of to_circuit()) and r_sim ~ 0.03 (not
+# resolved between them with 50 circuits), A_sim ~ 0.09 (no preparation
+# error in the simulator). The real device was 3.5-4 times worse than
+# FakeQmio in 7q, and r ~ 0.09 there needed ~1 ECR per layer, so 0.004 and
+# 0.009 bracket r = 0.095 (expected ~0.07 and ~0.14); the full run uses mu
+# interpolated in ECR per layer, as in 3q.
+# Shots: SEM is shot-noise dominated (A small), so 1000 shots per circuit.
+# Time: t ~ 0.03 + 0.0028 * gates + 0.00075 * shots s per circuit, 68-94
+# gates on average, so ~1 s per circuit, ~30 min for the 1800 circuits.
+# Transpile locally (qiskit-qmio) with the latest calibration; if the run
+# happens after Monday 12:00 (weekly recalibration), transpile again.
+config:
+  platform: "qmio"
+  simulation_type: "real"
+  output_path: "experiments_results"
+  circuits_path: "transpiled_circuits"
+  chunk_size: 50
+
+experiments:
+  - name: qmio_10q_pilot
+    params:
+      backend: "qmio"
+      qubits: 10
+      layout: [15, 19, 20, 21, 22, 23, 24, 29, 30, 31]
+      depths: [1, 2, 4, 8, 12, 16]
+      circuits_per_depth: 150
+      shots_per_circuit: 1000
+      percents: [0.004, 0.009]

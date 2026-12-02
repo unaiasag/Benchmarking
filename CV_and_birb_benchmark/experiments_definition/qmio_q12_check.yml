@@ -1,0 +1,45 @@
+# Health check of qubits 12, 11 and 15 (2026-11-30), before a 10q run without
+# the readout crosstalk 19-22 (readout resonators 2 MHz apart). Every 10q
+# layout without that pair needs qubit 12, whose SX fidelity is missing (0)
+# in every calibration file and whose T2 is missing too; its ECRs (12-11
+# 0.985, 12-13 0.982, 15-12 0.975) are good and its readout is poor
+# (lambda = 0.36 measured in the 15q pilot). Qubit 15 got worse in the
+# calibration of 30-11 (T1 97 -> 34 us, SX 0.9993 -> 0.9953). Qubit 11 is the
+# leaf chosen next to 12 (measured lambda 0.73 against 0.67 for 13).
+# Three 1q PCRB runs in one job (~5 min), same settings as qmio_q19_check_1q.
+# Transpiled with the calibration of 30-11.
+config:
+  platform: "qmio"
+  simulation_type: "real"
+  output_path: "experiments_results"
+  circuits_path: "transpiled_circuits"
+  chunk_size: 100
+
+experiments:
+  - name: qmio_q12_check_1q
+    params:
+      backend: "qmio"
+      qubits: 1
+      layout: [12]
+      depths: [2, 35, 70, 100]
+      circuits_per_depth: 100
+      shots_per_circuit: 100
+      percents: [1.0]
+  - name: qmio_q11_check_1q
+    params:
+      backend: "qmio"
+      qubits: 1
+      layout: [11]
+      depths: [2, 35, 70, 100]
+      circuits_per_depth: 100
+      shots_per_circuit: 100
+      percents: [1.0]
+  - name: qmio_q15_check_1q
+    params:
+      backend: "qmio"
+      qubits: 1
+      layout: [15]
+      depths: [2, 35, 70, 100]
+      circuits_per_depth: 100
+      shots_per_circuit: 100
+      percents: [1.0]

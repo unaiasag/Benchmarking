@@ -1,0 +1,33 @@
+# PCRB on QMIO: 11 qubits (2026-11-30, user decision, after the 10q batches).
+# Layout: the collision-free 10q layout plus qubit 13 (leaf on 12; ECR 12-13
+# 0.982, readout lambda 0.67 in the 15q pilot, resonator 7 MHz from 19):
+# 11-12-15-19-20-21-24-30-{29,31}, 12-13.
+# Expected A ~ 0.026 (10q measured 0.040 times the SPAM factor of 13). r per
+# ECR per layer is ~0.067 on QMIO (3q and 10q), so the window needs ~1.4 ECR
+# per layer; the native 11q Clifford has ~(11/10)^2 more 2Q gates, so mu ~
+# 0.0065. Three mu are transpiled to see the plateaus; one is chosen to run.
+# Plan: 25-min pilot (sbatch -t 00:25:00), then resume to finish (~2-2.5 h in
+# total for an r error of ~0.011).
+# Transpiled locally with the calibration of 30-11. Plateaus (executed ECR per
+# layer): mu = 0.0055 -> adapted 0.014599, 1.15 (closest side of a jump);
+# mu = 0.0065 -> 0.014816, 1.59; mu = 0.0075 -> 0.015038, 2.07. With r per
+# ECR per layer ~0.07-0.076 (10q), mu = 0.0055 gives r ~ 0.08-0.09 and
+# mu = 0.0065 r ~ 0.11-0.12, so mu = 0.0055 is run (the other two stay
+# transpiled).
+config:
+  platform: "qmio"
+  simulation_type: "real"
+  output_path: "experiments_results"
+  circuits_path: "transpiled_circuits"
+  chunk_size: 100
+
+experiments:
+  - name: qmio_11q
+    params:
+      backend: "qmio"
+      qubits: 11
+      layout: [11, 12, 13, 15, 19, 20, 21, 24, 29, 30, 31]
+      depths: [1, 2, 4, 8, 12, 16]
+      circuits_per_depth: 2000
+      shots_per_circuit: 300
+      percents: [0.0055]
