@@ -2,3 +2,20 @@
 **/.DS_Store
 #**/experiment_results/circuits*
 
+
+# Real-hardware PCRB results (kept out of the repo)
+/experiments_results/
+
+# Local access data for qmio/sync_qmio.sh (never published)
+qmio_access.local
+# Circuits prepared by "main.py transpile"
+CV_and_birb_benchmark/transpiled_circuits/
+# PCRB results (each execution in its own folder)
+CV_and_birb_benchmark/experiments_results/*
+
+# Experiment results are archived in Zenodo, not in git (the last version
+# with them in git is the tag results-in-git)
+GHZ/experiment_results/
+aws_GHZ/experiment_results/
+qmio_GHZ/experiment_results/
+CV_and_birb_benchmark/images_results/
