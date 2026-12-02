@@ -5,3 +5,10 @@
 
 # Real-hardware PCRB results (kept out of the repo)
 /experiments_results/
+
+# Local access data for qmio/sync_qmio.sh (never published)
+qmio_access.local
+# Circuits prepared by "main.py transpile"
+CV_and_birb_benchmark/transpiled_circuits/
+# New results (each execution in its own folder); the old tracked ones stay tracked
+CV_and_birb_benchmark/experiments_results/*

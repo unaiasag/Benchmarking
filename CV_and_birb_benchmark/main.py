@@ -1,3 +1,5 @@
+import glob
+import os
 import yaml
 import argparse
 import json
@@ -36,6 +38,17 @@ def readPlatformConfig(config):
         raise ValueError("'config.chunk_size' must be a positive integer")
 
     return platform, platform_options, chunk_size
+
+def readReferenceEvery(config):
+    """
+    'config.reference_every': benchmark circuits between two pairs of
+    readout reference circuits (default 100; 0 disables them). See
+    birb_test/execution_plan.py.
+    """
+    value = config.get("reference_every")
+    if value is not None and not (isinstance(value, int) and not isinstance(value, bool) and value >= 0):
+        raise ValueError("'config.reference_every' must be a non-negative integer")
+    return value
 
 def loadAndRunExperiments(file):
     """
@@ -100,6 +113,7 @@ def loadAndRunExperiments(file):
     # General config 
     config = data["config"]
     platform, platform_options, chunk_size = readPlatformConfig(config)
+    reference_every = readReferenceEvery(config)
     # IBM account name (not used on QMIO)
     user = config.get("user")
     if platform == "ibm" and user is None:
@@ -184,7 +198,8 @@ def loadAndRunExperiments(file):
                       show=False,
                       platform=platform,
                       platform_options=platform_options,
-                      chunk_size=chunk_size)
+                      chunk_size=chunk_size,
+                      reference_every=reference_every)
 
 def loadAndPrepareExperiments(file):
     """
@@ -349,7 +364,11 @@ def readAndPlotExperiment(file, datetime):
 
     backend = data['experiments'][0]['params']['backend']#['backend_name']
     qubits = data['experiments'][0]['params']['qubits']#data['qubits']
-    results_file_name = data['config']['output_path'] + '/' + 'results_' + backend + '_' + str(qubits) + 'q_' + datetime + '.json'
+    # The results file may be in the folder of its execution
+    # (<output_path>/<experiment>_<date>/) or directly in output_path (older runs)
+    name = 'results_' + backend + '_' + str(qubits) + 'q_' + datetime + '.json'
+    matches = sorted(glob.glob(os.path.join(data['config']['output_path'], '**', name), recursive=True))
+    results_file_name = matches[0] if matches else os.path.join(data['config']['output_path'], name)
 
     try:
         with open(results_file_name, "r") as f:

@@ -109,6 +109,15 @@ class TestConfig(unittest.TestCase):
         with self.assertRaises(ValueError):
             main.readPlatformConfig({"chunk_size": 0})
 
+    def test_reference_every_config(self):
+        import main
+        self.assertIsNone(main.readReferenceEvery({}))
+        self.assertEqual(main.readReferenceEvery({"reference_every": 0}), 0)
+        self.assertEqual(main.readReferenceEvery({"reference_every": 50}), 50)
+        for bad in (-1, 2.5, "10", True):
+            with self.assertRaises(ValueError):
+                main.readReferenceEvery({"reference_every": bad})
+
     def write(self, config, params):
         folder = tempfile.mkdtemp()
         os.makedirs(os.path.join(folder, "out"))

@@ -10,7 +10,12 @@
 #SBATCH --mem 16G
 #SBATCH -t 02:00:00
 #SBATCH -J pcrb_run
+# E-mail notifications: not set here (CESGA rejects jobs that ask for them
+# without an address, and the code is public). To receive them, set once on
+# QMIO (e.g. in ~/.bash_profile):
+#   export SBATCH_MAIL_TYPE=BEGIN,END,FAIL,TIME_LIMIT_80
+#   export SBATCH_MAIL_USER=<address>
 
 . qmio/modules.sh
 
-python main.py run "$1"
+python -u main.py run "$1"

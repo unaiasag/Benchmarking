@@ -177,10 +177,21 @@ and `depth_<d>.pk`. Percents already prepared with the same settings are skipped
 so an interrupted `transpile` can simply be run again. `run` executes the stored
 circuits; the counts are saved after every chunk of circuits in
 `mu_<percent>/execution_checkpoint.json`, so an interrupted `run` resumes where it
-stopped when the same command is run again. The output folder receives
-`results_*.json`, `counts_*.json` (counts of every circuit) and the calibration
+stopped when the same command is run again. Each execution writes its files in
+its own folder `<output_path>/<name>_<date>/`: `results_*.json`, `counts_*.json` (counts of every circuit) and the calibration
 right before (`*_before.*`) and right after the execution. Every JSON file has a
 `format_version`. The `output_path` and `circuits_path` folders must exist.
+
+The executed circuits are kept for reporting and are never overwritten. On a
+real execution, `run` writes `circuits_manifest.json` in the execution folder
+(SHA-256 of `config.json` and every `depth_*.pk`, without copying them) and a
+copy of each checkpoint (`execution_checkpoint_mu_<percent>.json`: raw counts in
+execution order, jobs, times), and makes the circuit files read-only. Where the
+circuits were transpiled, `python3 -m utils.circuit_archive <output_path>/<name>_<date>`
+checks them against the manifest and places them in `<name>_<date>/circuits/`
+(hard links, so they take no extra space), writes `SHA256SUMS` and makes the
+execution folder read-only (`--circuits <folder>` if the experiment folder was
+renamed). For QMIO, `qmio/sync_qmio.sh results` does this automatically.
 
 Keys of `config`:
 
@@ -213,7 +224,34 @@ sbatch qmio/submit_run.sh experiments_definition/qmio_example.yml # repeat if it
 ```
 
 Transpile and run with the same Qiskit version (pickled circuits are not
-portable across versions), i.e. both inside the QMIO modules (`qmio/modules.sh`).
+portable across versions), i.e. both inside the QMIO modules (`qmio/modules.sh`),
+or transpile on another computer with the same versions and upload the circuits.
+The `qpu` partition has a single node, so transpiling there occupies the QPU.
+
+Transpiling on another computer:
+
+```bash
+# once: environment with the same versions as QMIO
+conda create -n qiskit-qmio python=3.11
+conda activate qiskit-qmio
+pip install qiskit==2.2.3 qiskit-aer==0.17.2 numpy==1.26.4 scipy==1.13.0 \
+            matplotlib networkx rich pyyaml qmio==0.1.3
+pip install --no-deps git+https://github.com/gomeztato/qmiotools.git@88c30d9   # 0.2.1
+conda env config vars set ZMQ_SERVER=none QMIO_CALIBRATIONS=$HOME/qmio_calibrations
+# access data (user, host) in qmio/qmio_access.local, ignored by git
+
+# every day (calibrations change at 12:00)
+qmio/sync_qmio.sh calibrations                       # latest calibration file
+python main.py transpile experiments_definition/<file>.yml
+qmio/sync_qmio.sh circuits <name> experiments_definition/<file>.yml
+# on QMIO: sbatch qmio/submit_run.sh experiments_definition/<file>.yml
+qmio/sync_qmio.sh results [<name>_<date>]            # bring the results back (all, or one execution)
+                                                     # and archive the executed circuits with them
+```
+
+`sync_qmio.sh` never overwrites: `circuits` stops if the experiment already exists
+on QMIO, `get-circuits` and `results <folder>` stop if the folder exists here, and
+`results` without a folder only adds missing files.
 
 ### Tests
 

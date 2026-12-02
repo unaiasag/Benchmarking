@@ -39,6 +39,8 @@ import networkx as nx
 
 from birb_test.backends import make_platform
 from birb_test.execution_checkpoint import ExecutionCheckpoint, files_fingerprint
+from birb_test.execution_plan import (INTERLEAVED_ORDER, DEFAULT_REFERENCE_EVERY, execution_plan,
+                                      reference_circuits, readout_summary)
 
 from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor, as_completed
 
@@ -305,6 +307,13 @@ class BiRBTest(ABC):
         # Circuits per execution call when running prepared circuits
         # (None: all the circuits of a percent at once)
         self.chunk_size = self.platform.default_chunk_size
+        # Benchmark circuits between two pairs of readout reference circuits
+        # (0: none). See birb_test/execution_plan.py
+        self.reference_every = DEFAULT_REFERENCE_EVERY
+        # Filled by run() for prepared circuits: counts of the readout
+        # references and position of every circuit in the execution
+        self.reference_counts = None
+        self.execution_positions = None
 
     def _getEigenVectorGates(self, gate, eigenvalue):
         """
@@ -1279,14 +1288,16 @@ class BiRBTest(ABC):
         """
         Runs the test for every depth.
 
-        Prepared circuits (real devices, and every QMIO mode) are executed in
-        depth order: all the circuits of one depth followed by those of the
-        next one. By default they are sent all at once (one job); a platform
-        or the YAML may set a chunk size, and then they are sent in
-        consecutive chunks, keeping the same order. The counts of each chunk
-        are stored in <file_prefix>/execution_checkpoint.json as soon as they
-        arrive, so an interrupted execution is resumed by running the same
-        command again (see execution_checkpoint.py).
+        Prepared circuits (real devices, and every QMIO mode) are executed
+        with the depths interleaved round-robin (one circuit of each depth,
+        then the next one of each depth...), with a pair of readout
+        reference circuits (|0...0> and |1...1>) every self.reference_every
+        circuits; see execution_plan.py. By default they are sent all at
+        once (one job); a platform or the YAML may set a chunk size, and then
+        they are sent in consecutive chunks, keeping the same order. The
+        counts of each chunk are stored in <file_prefix>/execution_checkpoint.json
+        as soon as they arrive, so an interrupted execution is resumed by
+        running the same command again (see execution_checkpoint.py).
 
         The calibration is taken right before the first chunk and right after
         the last one (self.calibration_before / self.calibration_after), and
@@ -1349,7 +1360,26 @@ class BiRBTest(ABC):
                 all_paulis.extend(paulis)
                 depth_files.append(filepath)
 
-            total = len(all_circuits)
+            # Execution order: interleaved depths plus readout references
+            sizes = [offsets[d][1] - offsets[d][0] for d in self.depths]
+            plan = execution_plan(sizes, self.reference_every)
+            reference = {}
+            if self.reference_every:
+                ref0, ref1, reference_qubits = reference_circuits(all_circuits[0])
+                reference = {0: ref0, 1: ref1}
+            sequence = []
+            positions_done = []
+            done = 0
+            for entry in plan:
+                positions_done.append(done)
+                if entry[0] == "circuit":
+                    _, d, i = entry
+                    sequence.append(all_circuits[offsets[self.depths[d]][0] + i])
+                    done += 1
+                else:
+                    sequence.append(reference[entry[1]])
+
+            total = len(sequence)
             metadata = {
                 "circuits_fingerprint": files_fingerprint(depth_files),
                 "platform": self.platform.name,
@@ -1357,7 +1387,10 @@ class BiRBTest(ABC):
                 "sim_type": self.sim_type,
                 "shots_per_circuit": self.shots_per_circuit,
                 "depths": list(self.depths),
-                "circuits_per_depth": [offsets[d][1] - offsets[d][0] for d in self.depths],
+                "circuits_per_depth": sizes,
+                "order": INTERLEAVED_ORDER,
+                "reference_every": self.reference_every,
+                "executions": total,
             }
             checkpoint = ExecutionCheckpoint(file_prefix)
             checkpoint.load_or_start(metadata)
@@ -1377,8 +1410,9 @@ class BiRBTest(ABC):
                     start = checkpoint.done
                     stop = min(start + chunk, total)
                     print(f"Sending circuits [{start}, {stop}) of {total} "
-                          f"({len(self.depths)} depths, {self.shots_per_circuit} shots each)")
-                    counts, job_record = self.platform.run(all_circuits[start:stop],
+                          f"({len(self.depths)} depths interleaved, "
+                          f"{self.shots_per_circuit} shots each)")
+                    counts, job_record = self.platform.run(sequence[start:stop],
                                                            self.shots_per_circuit)
                     checkpoint.add_chunk(start, stop, counts, job_record)
             finally:
@@ -1391,20 +1425,41 @@ class BiRBTest(ABC):
             else:
                 self.calibration_after = checkpoint.load_calibration("after")
 
-            all_counts = checkpoint.all_counts()
+            # Back to depth order
+            executed = checkpoint.all_counts()
+            depth_counts = {d: [None] * n for d, n in zip(self.depths, sizes)}
+            self.execution_positions = {d: [None] * n for d, n in zip(self.depths, sizes)}
+            self.reference_counts = []
+            for k, (entry, counts) in enumerate(zip(plan, executed)):
+                if entry[0] == "circuit":
+                    _, d, i = entry
+                    depth_counts[self.depths[d]][i] = counts
+                    self.execution_positions[self.depths[d]][i] = k
+                else:
+                    self.reference_counts.append({"position": k, "state": entry[1],
+                                                  "counts": counts})
+
             self.counts_per_depth = {}
             for depth in self.depths:
                 start, stop = offsets[depth]
-                self.counts_per_depth[depth] = all_counts[start:stop]
-                depth_result = self._expectationsFromCounts(all_counts[start:stop],
+                self.counts_per_depth[depth] = depth_counts[depth]
+                depth_result = self._expectationsFromCounts(depth_counts[depth],
                                                             all_paulis[start:stop])
                 results_per_depth.append(depth_result)
                 valid_depths.append(depth)
                 print(f"depth {depth}: mean {statistics.mean(depth_result):.4f}")
 
+            readout = None
+            if self.reference_every:
+                readout = readout_summary(plan, executed, reference_qubits, positions_done)
+                readout["every"] = self.reference_every
+                for warning in readout["warnings"]:
+                    print(f"[WARNING] {warning}")
+
             jobs = checkpoint.job_records()
 
         else:
+            readout = None
             self.calibration_before = self._calibrationSnapshot()
 
             with Progress(
@@ -1455,10 +1510,12 @@ class BiRBTest(ABC):
 
         self.execution_info = {
             "platform": self.platform.name,
-            "mode": ("prepared_circuits_depth_order" if self.platform.runs_prepared_circuits
+            "mode": ("prepared_circuits_interleaved" if self.platform.runs_prepared_circuits
                      else "simulation"),
             "depth_order": list(self.depths),
+            "order": INTERLEAVED_ORDER if self.platform.runs_prepared_circuits else None,
             "chunk_size": self.chunk_size if self.platform.runs_prepared_circuits else None,
+            "readout_references": readout,
             "resumed": None if self.checkpoint is None else self.checkpoint.resumed,
             "jobs": jobs,
             "calibration_before": None if before is None else

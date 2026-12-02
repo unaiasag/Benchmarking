@@ -12,10 +12,18 @@ It checks:
     1. Python/Qiskit versions and the packages used by the code.
     2. The latest calibration file and the error rates in the Target (they are
        needed by the noise-aware layout selection), including broken couplers.
-    3. Bit order of the counts: X on one qubit must read '...01' in Qiskit
-       order (clbit 0 rightmost); otherwise every result would be wrong.
-       A barrier before the measurements is included, as in the benchmark
-       circuits.
+    2b. Offline: whether qmiotools writes the qubit indices of the QASM
+       correctly ('q[22]' must not become 'q[2]2' when the circuit also
+       uses qubit 2, as happens with a barrier on every qubit).
+    3. Bit order of the counts: with X on the qubit measured into clbit 0,
+       the rightmost character (Qiskit order) must read 1; otherwise every
+       result would be wrong. The two qubits with the best readout and X
+       errors are used (or --qubits). A barrier before the measurements is
+       included, as in the benchmark circuits. On the QPU the check gives up
+       after --qpu-timeout seconds instead of using the whole SLURM job.
+    3b. On the processor: X on a qubit a, barrier on every qubit, measure a
+       qubit b whose index starts with the digit of a (e.g. 2 and 22). It
+       must read 0; if it reads 1, the circuits run on the wrong qubit.
     4. Optionally, a few prepared benchmark circuits (depth_<d>.pk of the
        smallest depth): their mean eigenvalue must be clearly positive.
 
@@ -27,12 +35,15 @@ import importlib
 import os
 import pickle
 import platform
+import signal
 import sys
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 FAILURES = []
+CALIBRATION_FILE = None
 
 
 def report(ok, message):
@@ -75,43 +86,156 @@ def check_calibration(calibrations_path):
         report(False, str(e))
         return None
     print(f"  latest file: {path} (date {calibration_date(path)})")
+    global CALIBRATION_FILE
+    CALIBRATION_FILE = path
     backend = QmioBackend(calibration_file=path)
     target = backend.target
     for name in ("ecr", "sx", "x", "measure"):
         errors = [p.error for p in target[name].values() if p is not None]
         report(len(errors) == len(target[name]) and all(e is not None for e in errors),
                f"{name}: {len(target[name])} entries with error rates "
-               f"(min {min(errors):.4g}, max {max(errors):.4g})" if errors else f"{name}: no error rates")
-    broken = [q for q, p in target["ecr"].items() if p is not None and p.error is not None and p.error >= 1]
-    print(f"  couplers with error 1 (never used by the layout selection): {broken or 'none'}")
-    return path
+               f"(min {min(errors):.4g}, max {max(errors):.6g})" if errors else f"{name}: no error rates")
+    # Elements that are unusable in practice (the layout selection avoids
+    # them through the estimated success probability; error 1 is excluded)
+    for name, limit in (("ecr", 0.5), ("sx", 0.5), ("x", 0.5), ("measure", 0.4)):
+        bad = {q: round(p.error, 4) for q, p in target[name].items()
+               if p is not None and p.error is not None and p.error >= limit}
+        print(f"  {name} with error >= {limit}: {bad or 'none'}")
+    return target
 
 
-def bit_order_circuits(qubit):
+def best_qubits(target, count=2):
+    """Qubits with the lowest readout + X error (for the bit-order check)."""
+    score = {}
+    for (q,), props in target["measure"].items():
+        x = target["x"].get((q,))
+        score[q] = (props.error or 0) + ((x.error or 0) if x is not None else 0)
+    return sorted(score, key=score.get)[:count]
+
+
+def bit_order_circuits(qa, qb):
+    """X on qa (first circuit) or on qb (second); qa -> clbit 0, qb -> clbit 1."""
     from qiskit import QuantumCircuit
     circuits = []
-    for flipped in (qubit, qubit + 1):
+    for flipped in (qa, qb):
         qc = QuantumCircuit(32, 2)
         qc.x(flipped)
         qc.barrier()
-        qc.measure(qubit, 0)
-        qc.measure(qubit + 1, 1)
+        qc.measure(qa, 0)
+        qc.measure(qb, 1)
         circuits.append(qc)
     return circuits
 
 
-def check_bit_order(platform_obj, label, qubit):
-    print(f"3. Bit order on {label} (qubits {qubit}, {qubit + 1})")
-    counts, record = platform_obj.run(bit_order_circuits(qubit), 1000)
-    for c, expected in zip(counts, ("01", "10")):
-        top = max(c, key=c.get)
-        report(top == expected and sum(c.values()) == 1000,
-               f"X on {'first' if expected == '01' else 'second'} qubit -> most frequent '{top}' "
-               f"(expected '{expected}', {c.get(expected, 0)}/1000)")
+def check_bit_order(platform_obj, label, qa, qb, shots=1000):
+    """
+    In Qiskit order clbit 0 is the rightmost character. With X on qa, the
+    probability of reading 1 must be high for clbit 0 (rightmost) and low for
+    clbit 1; with X on qb, the other way round. If both are swapped, the
+    order is reversed.
+    """
+    print(f"3. Bit order on {label} (qubits {qa} -> clbit 0, {qb} -> clbit 1)", flush=True)
+    start = time.time()
+    counts, record = platform_obj.run(bit_order_circuits(qa, qb), shots)
+    print(f"  executed in {time.time() - start:.1f} s", flush=True)
+    for c, flipped in zip(counts, ("first", "second")):
+        total = sum(c.values())
+        p0 = sum(n for b, n in c.items() if b.replace(" ", "")[-1] == "1") / total   # clbit 0
+        p1 = sum(n for b, n in c.items() if b.replace(" ", "")[-2] == "1") / total   # clbit 1
+        if flipped == "first":
+            ok, reversed_ = p0 > 0.5 > p1, p1 > 0.5 > p0
+        else:
+            ok, reversed_ = p1 > 0.5 > p0, p0 > 0.5 > p1
+        verdict = "" if ok else (" -> ORDER REVERSED" if reversed_ else " -> inconclusive (noisy qubits?)")
+        report(ok and total == shots,
+               f"X on {flipped} qubit: P(clbit0=1) = {p0:.3f}, P(clbit1=1) = {p1:.3f}, "
+               f"counts {dict(sorted(c.items()))}{verdict}")
+
+
+def mapping_qubits(target):
+    """
+    A good one-digit qubit a (1, 2 or 3) and a good qubit b whose index starts
+    with the same digit (10a..10a+9), for the qubit-index check.
+    """
+    score = {}
+    for (q,), props in target["measure"].items():
+        x = target["x"].get((q,))
+        score[q] = (props.error or 0) + ((x.error or 0) if x is not None else 0)
+    best = None
+    for a in (1, 2, 3):
+        for b in range(10 * a, min(10 * a + 10, len(score))):
+            pair_score = score.get(a, 9) + score.get(b, 9)
+            if best is None or pair_score < best[0]:
+                best = (pair_score, a, b)
+    return best[1], best[2]
+
+
+def mapping_circuits(qa, qb):
+    """
+    X only on qa, a barrier on every qubit (like the final barrier of the
+    benchmark circuits) and a measurement of qb (first circuit); X on qb and
+    a measurement of qb (second circuit).
+    """
+    from qiskit import QuantumCircuit
+    circuits = []
+    for flipped in (qa, qb):
+        qc = QuantumCircuit(32, 1)
+        qc.x(flipped)
+        qc.barrier()
+        qc.measure(qb, 0)
+        circuits.append(qc)
+    return circuits
+
+
+def check_qasm_indices(target, calibration_file):
+    """
+    Offline: does qmiotools write the qubit indices of the QASM correctly?
+    Its _to_qasm2 replaces 'q[a]' textually, which also changes the start of
+    'q[ab]' when both are in the circuit (the full barrier makes that always
+    true): 'q[22]' becomes 'q[2]2'.
+    """
+    import re
+    from qmiotools.integrations.qiskitqmio import QmioBackend
+    qa, qb = mapping_qubits(target)
+    backend = QmioBackend(calibration_file=calibration_file)
+    qasm = backend._to_qasm2(mapping_circuits(qa, qb)[0])
+    malformed = re.findall(r"q\[\d+\]\d+", qasm)
+    measure = re.search(r"measure ([^ ]+) ->", qasm).group(1)
+    print(f"  QASM of 'X on {qa}, barrier, measure {qb}': x {re.search(r'x ([^;]+);', qasm).group(1)}; "
+          f"measure {measure}")
+    report(not malformed, "qmiotools writes the qubit indices correctly" if not malformed else
+           f"qmiotools writes malformed qubit indices ({sorted(set(malformed))[:5]}...): "
+           f"qubit {qb} is sent as {measure}")
+    return qa, qb
+
+
+def check_qubit_mapping(platform_obj, label, qa, qb, shots=1000):
+    """
+    On the processor: X on qa, full barrier, measure qb. If qb is really
+    measured it reads 0; if it reads 1, the circuit was executed on qa
+    (the malformed index 'q[a]b' is read as 'q[a]').
+    """
+    print(f"3b. Qubit indices on {label} (X on {qa}, barrier on every qubit, measure {qb})", flush=True)
+    try:
+        counts, _ = platform_obj.run(mapping_circuits(qa, qb), shots)
+    except Exception as e:
+        report(False, f"the processor rejected the circuits: {e}")
+        return
+    p_other = counts[0].get("1", 0) / sum(counts[0].values())
+    p_same = counts[1].get("1", 0) / sum(counts[1].values())
+    if p_other < 0.5 < p_same:
+        verdict = f"qubit {qb} is measured, as requested"
+    elif p_other > 0.5:
+        verdict = f"WRONG QUBIT: measuring {qb} reads the X applied to {qa}"
+    else:
+        verdict = "inconclusive (noisy qubits?)"
+    report(p_other < 0.5 < p_same,
+           f"X on {qa}: P(read 1 on {qb}) = {p_other:.3f}; X on {qb}: P(read 1 on {qb}) = {p_same:.3f} "
+           f"-> {verdict}")
 
 
 def check_circuits(platform_obj, folder, label, num=5):
-    print(f"4. Prepared circuits on {label}: {folder}")
+    print(f"4. Prepared circuits on {label}: {folder}", flush=True)
     import json
     with open(os.path.join(folder, "config.json")) as f:
         config = json.load(f)
@@ -138,12 +262,20 @@ def check_circuits(platform_obj, folder, label, num=5):
                        f"mean eigenvalue {mean:.3f} (each: {[round(m, 3) for m in means]})")
 
 
+class QPUTimeout(Exception):
+    pass
+
+
 def main():
+    sys.stdout.reconfigure(line_buffering=True)
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--qpu", action="store_true", help="also run the checks on the QPU")
     parser.add_argument("--circuits", help="folder of one percent (mu_<percent>) with depth_*.pk")
     parser.add_argument("--calibrations", help="calibration folder (default $QMIO_CALIBRATIONS)")
-    parser.add_argument("--qubit", type=int, default=0, help="first qubit of the bit-order check")
+    parser.add_argument("--qubits", type=int, nargs=2, help="qubits of the bit-order check "
+                        "(default: the two with the lowest readout + X error)")
+    parser.add_argument("--qpu-timeout", type=int, default=900,
+                        help="seconds to wait for the QPU before giving up (default 900)")
     args = parser.parse_args()
 
     check_environment()
@@ -151,18 +283,34 @@ def main():
         print("\nFix the environment first.")
         sys.exit(1)
 
-    check_calibration(args.calibrations)
+    target = check_calibration(args.calibrations)
+    qa, qb = args.qubits if args.qubits else best_qubits(target)
+    print("2b. Qubit indices in the QASM sent by qmiotools")
+    ma, mb = check_qasm_indices(target, CALIBRATION_FILE)
 
     from birb_test.backends import make_platform
     options = {"calibrations_path": args.calibrations} if args.calibrations else {}
     modes = [("fake", "FakeQmio")] + ([("real", "the QPU")] if args.qpu else [])
     for sim_type, label in modes:
+        print(f"[{time.strftime('%H:%M:%S')}] creating the platform for {label}", flush=True)
         platform_obj = make_platform("qmio", "qmio", sim_type, "job", None, **options)
+
+        def on_timeout(signum, frame):
+            raise QPUTimeout()
+
+        if sim_type == "real":
+            signal.signal(signal.SIGALRM, on_timeout)
+            signal.alarm(args.qpu_timeout)
         try:
-            check_bit_order(platform_obj, label, args.qubit)
+            check_bit_order(platform_obj, label, qa, qb)
+            check_qubit_mapping(platform_obj, label, ma, mb)
             if args.circuits:
                 check_circuits(platform_obj, args.circuits, label)
+        except QPUTimeout:
+            report(False, f"the QPU did not answer in {args.qpu_timeout} s (busy QPU, "
+                          f"reservation, or connection problem)")
         finally:
+            signal.alarm(0)
             platform_obj.close()
 
     print()

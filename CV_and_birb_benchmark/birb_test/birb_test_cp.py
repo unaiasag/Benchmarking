@@ -643,6 +643,8 @@ class BiRBTestCP(BiRBTest):
             # Number of DAG layers per portion: ceil(p*d) or floor(p*d)
             "layer_rounding": self.layer_rounding,
             "layout": [int(q) for q in self.subset],
+            # Calibration used for transpilation (QMIO: file and missing data filled)
+            "calibration": self.platform.calibration_info(),
             # How the layout was chosen: candidates from the free transpilation
             # scored by estimated success probability, or VF2 search
             "layout_selection": self.layout_selection,

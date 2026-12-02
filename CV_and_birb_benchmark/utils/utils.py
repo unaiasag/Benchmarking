@@ -14,6 +14,7 @@ from datetime import datetime
 
 from birb_test import BiRBTestCP
 from birb_test.birb_test import FORMAT_VERSION
+from utils.circuit_archive import write_manifest, MANIFEST
 
 # seaborn is only used for the style and colours of the plots; it is optional
 # (it may not be available on every cluster, e.g. QMIO)
@@ -91,7 +92,8 @@ def plotMultipleBiRBTests(results_per_percent,
                           backend_name, 
                           qubits, 
                           file_name, 
-                          show=False):
+                          show=False,
+                          folder="images_results"):
     """
     Plot the results from multiple BiRB test
 
@@ -161,7 +163,8 @@ def plotMultipleBiRBTests(results_per_percent,
 
     # Save figure
     filename = f"Fit_curve_for_{backend_name}_with_{qubits}_qubits.png"
-    filepath = os.path.join("images_results", filename)
+    os.makedirs(folder, exist_ok=True)
+    filepath = os.path.join(folder, filename)
 
     plt.savefig(filepath)
 
@@ -172,7 +175,8 @@ def plotEvolutionPercent(results_per_percent,
                          backend_name,
                          file_name, 
                          qubits, 
-                         show=False):
+                         show=False,
+                         folder="images_results"):
     """
     Plot the mean infidelities per percent of depth of a clifford circuit 
 
@@ -212,7 +216,8 @@ def plotEvolutionPercent(results_per_percent,
     plt.tight_layout()
     # Construir el nombre del archivo
     filename = f"Mean_infidelity_evolution_with_the_percent_of_the_clifford_{backend_name}_{qubits}q.png"
-    filepath = os.path.join("images_results", filename)
+    os.makedirs(folder, exist_ok=True)
+    filepath = os.path.join(folder, filename)
 
     plt.savefig(filepath)
 
@@ -350,7 +355,7 @@ def fitModel(results_per_depth, valid_depths, n, sem_factor=3.0, min_resolved_de
 
 def runExperiment(user, sim_type, execution_mode, circuits_folder, output_folder, backend, qubits,
                   depths, circuits_per_depth, shots_per_circuit, percents, show=False,
-                  platform="ibm", platform_options=None, chunk_size=None):
+                  platform="ibm", platform_options=None, chunk_size=None, reference_every=None):
     """
         Run an experiment and save the results in a file 
 
@@ -370,7 +375,9 @@ def runExperiment(user, sim_type, execution_mode, circuits_folder, output_folder
                 one subfolder of transpiled circuits per percent (see
                 resolvePercentFolder for experiments prepared before that)
 
-            output_folder (string): Path to the folder to store the data
+            output_folder (string): Path to the folder to store the data; each
+                execution writes its files (results, counts, calibrations,
+                plots) in its own subfolder <experiment name>_<date>
 
             backend (string): Name of the IBM quantum backend (real or simulated) to run the tests on.
 
@@ -395,6 +402,10 @@ def runExperiment(user, sim_type, execution_mode, circuits_folder, output_folder
                 default of the platform; IBM sends all the circuits of a
                 percent in one job). The progress is saved after every chunk,
                 so an interrupted execution is resumed by running again.
+
+            reference_every (int | None): Benchmark circuits between two pairs
+                of readout reference circuits (None: the default, 100; 0: no
+                references). See birb_test/execution_plan.py
     """
 
     start_date_str = datetime.today().strftime('%Y-%m-%d_%H-%M')
@@ -428,8 +439,15 @@ def runExperiment(user, sim_type, execution_mode, circuits_folder, output_folder
     calibration_end = None
     # Counts of every circuit, per depth, for each percent
     counts_per_percent = []
+    # Position of every circuit in the execution sequence, and counts of the
+    # readout reference circuits, for each percent
+    positions_per_percent = []
+    references_per_percent = []
     # Execution checkpoints, marked as saved once the results are written
     checkpoints = []
+    # (percent, circuits folder, depths, checkpoint) of the executed percents,
+    # for the manifest of the executed circuits
+    executed_circuits = []
 
     for percent in percents:
 
@@ -455,6 +473,8 @@ def runExperiment(user, sim_type, execution_mode, circuits_folder, output_folder
                        platform_options=platform_options)
         if chunk_size is not None:
             t.chunk_size = chunk_size
+        if reference_every is not None:
+            t.reference_every = reference_every
 
         # Each percent has its own subfolder (old experiments: the experiment folder)
         file_prefix = resolvePercentFolder(circuits_folder, percent)
@@ -468,8 +488,12 @@ def runExperiment(user, sim_type, execution_mode, circuits_folder, output_folder
         execution_per_percent.append(t.execution_info)
         counts_per_percent.append(None if t.counts_per_depth is None else
                                   {str(d): c for d, c in t.counts_per_depth.items()})
+        positions_per_percent.append(None if t.execution_positions is None else
+                                     {str(d): p for d, p in t.execution_positions.items()})
+        references_per_percent.append(t.reference_counts)
         if t.checkpoint is not None:
             checkpoints.append(t.checkpoint)
+            executed_circuits.append((percent, file_prefix, list(t.depths), t.checkpoint))
         if calibration_start is None:
             calibration_start = t.calibration_before
         calibration_end = t.calibration_after
@@ -512,7 +536,11 @@ def runExperiment(user, sim_type, execution_mode, circuits_folder, output_folder
     # calibration at the end, as in older experiments)
     file_name_qubit_properties_before = f"qubit_properties_{backend}_{qubits}q_{start_date_str}_before.json"
     file_name_target_before = f"qubit_properties_{backend}_{qubits}q_{start_date_str}_before.pkl"
+    # Every execution gets its own folder: <output_path>/<experiment>_<date>/
+    run_name = f"{os.path.basename(os.path.normpath(circuits_folder))}_{start_date_str}"
+    output_folder = os.path.join(output_folder, run_name)
     os.makedirs(output_folder, exist_ok=True)
+    print(f"Results of this execution in {output_folder}")
     filepath_results = os.path.join(output_folder, file_name_results)
 
     calibration_dates = {
@@ -554,9 +582,13 @@ def runExperiment(user, sim_type, execution_mode, circuits_folder, output_folder
                    "shots_per_circuit": shots_per_circuit,
                    "bit_order": "qiskit (clbit 0 is the rightmost character)",
                    "results_file": file_name_results,
-                   "counts_per_percent": [{"percent": p, "counts_per_depth": c}
-                                          for p, c in zip(percents, counts_per_percent)]}, f)
-    print("Counts saved in file: " + file_name_counts)
+                   "counts_per_percent": [{"percent": p, "counts_per_depth": c,
+                                           "execution_position_per_depth": pos,
+                                           "readout_reference_counts": ref}
+                                          for p, c, pos, ref in zip(percents, counts_per_percent,
+                                                                    positions_per_percent,
+                                                                    references_per_percent)]}, f)
+    print("Counts saved in file: " + os.path.join(output_folder, file_name_counts))
 
     for snapshot, name_json, name_pkl in ((calibration_end, file_name_qubit_properties, file_name_target),
                                           (calibration_start, file_name_qubit_properties_before, file_name_target_before)):
@@ -577,30 +609,48 @@ def runExperiment(user, sim_type, execution_mode, circuits_folder, output_folder
             with open(os.path.join(output_folder, name_raw), "w") as f:
                 json.dump({"format_version": FORMAT_VERSION,
                            "source": snapshot.get("source"),
-                           "calibration": snapshot["raw_calibration"]}, f)
+                           "calibration": snapshot["raw_calibration"],
+                           # values of the raw calibration replaced in the Target
+                           "missing_data_filled": snapshot.get("missing_data_filled")}, f)
 
     # The checkpoints of these executions are now saved: a new execution of
     # the same circuits starts from scratch (the old checkpoint is archived)
     for checkpoint in checkpoints:
-        checkpoint.mark_saved(file_name_results)
+        checkpoint.mark_saved(os.path.join(run_name, file_name_results))
+
+    # Manifest of the executed circuits (SHA-256 of every file, not a copy, so
+    # nothing is stored twice) and copy of the checkpoints; the circuit files
+    # become read-only. 'python3 -m utils.circuit_archive <run folder>' puts
+    # the circuits into the run folder where they were transpiled.
+    if executed_circuits:
+        try:
+            write_manifest(output_folder, run_name, file_name_results, circuits_folder,
+                           executed_circuits, FORMAT_VERSION)
+            print(f"Manifest of the executed circuits: {os.path.join(output_folder, MANIFEST)}")
+        except (OSError, RuntimeError) as error:
+            print(f"[bold red]WARNING: manifest of the executed circuits not written "
+                  f"({error}); the results are saved[/bold red]")
 
     plotMultipleBiRBTests(results_per_percent,
                           backend,
                           qubits,
                           file_name_results,
-                          show)
+                          show,
+                          folder=output_folder)
 
     plotEvolutionPercent(results_per_percent,
                          backend,
                          file_name_results, 
                          qubits,
-                         show)
+                         show,
+                         folder=output_folder)
 
     plotCliffordVolume(results_per_percent, 
                        backend,
                        qubits,
                        file_name_results,
-                       show)
+                       show,
+                       folder=output_folder)
     
 def preparedPercent(folder, percent, qubits, depths, circuits_per_depth):
     """
@@ -748,7 +798,7 @@ def prepareExperiment(user, sim_type, execution_mode, output_folder, backend, qu
         print()
 
 def plotCliffordVolume(results_per_percent, backend_name, qubits, file_name,
-                       show=False):
+                       show=False, folder="images_results"):
 
     """
     Plot the mean infidelities of a Clifford, counting the measurement effect,
@@ -852,7 +902,8 @@ def plotCliffordVolume(results_per_percent, backend_name, qubits, file_name,
 
     # Save figure
     filename = f"Clifford_volume_{backend_name}_with_{qubits}_qubits.png"
-    filepath = os.path.join("images_results", filename)
+    os.makedirs(folder, exist_ok=True)
+    filepath = os.path.join(folder, filename)
 
     plt.savefig(filepath)
 

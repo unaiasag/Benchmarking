@@ -1,7 +1,9 @@
 """
 Checkpoint of the execution of the prepared circuits of one percent.
 
-The circuits are executed in chunks, in depth order. The counts of every
+The circuits are executed in chunks, following the execution plan
+(interleaved depths plus readout references, see execution_plan.py); the
+"start"/"stop" of each chunk are positions in that plan. The counts of every
 chunk are written to <percent folder>/execution_checkpoint.json as soon as
 they arrive, so an execution interrupted by a time limit (for example the 2 h
 of a SLURM job on QMIO) can be resumed by running the same command again:

@@ -132,6 +132,13 @@ class Platform(ABC):
                           "qubit_properties": list[dict] for every qubit}
         """
 
+    def calibration_info(self):
+        """
+        Calibration used for transpilation, stored in config.json by
+        'transpile' (None when the platform has nothing to add).
+        """
+        return None
+
     def close(self):
         """Release resources (sessions); called at the end of an execution."""
 
