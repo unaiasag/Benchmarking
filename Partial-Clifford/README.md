@@ -21,6 +21,7 @@ Partial-Clifford/
 │   ├── execution_checkpoint.py  # chunked execution that resumes after an interruption
 │   ├── experiment.py       # workflow: prepare, run, fit, plots and saved files
 │   ├── circuit_archive.py  # manifest and archive of the executed circuits
+│   ├── combine_runs.py     # combination of batches of the same experiment
 │   └── platform.py         # Platform interface and make_platform()
 ├── platforms/
 │   ├── ibm/
@@ -96,6 +97,29 @@ checks them against the manifest and places them in `<name>_<date>/circuits/`
 (hard links, so they take no extra space), writes `SHA256SUMS` and makes the
 execution folder read-only (`--circuits <folder>` if the experiment folder was
 renamed). For QMIO, `sync_qmio.sh results` does this automatically.
+
+
+### Combining batches
+
+An experiment executed in several batches (same percent, adapted percent,
+depths, layout and shots, different random circuits) is combined with
+
+```bash
+python -m core.combine_runs <results>/<run 1> <results>/<run 2> --output <results>/combined/<name>
+```
+
+The executions are not modified. The new folder receives `results_<name>.json`
+with the joined per-circuit values (same `results_saved` format as an
+execution), the official fit of the combination (`fitModel`), the fit of each
+batch, a compatibility test of the batches (χ² of their means at every depth),
+a bootstrap of the official rule (resampling within each batch) and weighted
+nonlinear fits, one of them with a common p and one A per batch. It refuses to
+combine batches that are not comparable (another plateau of the binary search,
+other qubits or depths, or the same circuits twice) and never overwrites.
+It also draws the figures of an execution (fit curve, Clifford volume,
+infidelity per percent) and `Batches_<name>.png`, with the mean of every batch
+at every depth and the fits (`--no-plots` to skip them; `--plot <combined
+folder>` redraws them).
 
 
 ## Experiment definitions
