@@ -24,7 +24,7 @@ def synthetic(means, sd=0.05, n=200, seed_value=0):
 class TestFit(unittest.TestCase):
 
     def fit(self, results, depths, n=2):
-        from utils.utils import fitModel
+        from core.experiment import fitModel
         with quiet():
             return fitModel(results, depths, n)
 
@@ -79,7 +79,7 @@ class TestFit(unittest.TestCase):
         self.assertTrue(any("not sampled enough" in w for w in info["warnings"]))
 
     def test_needs_two_circuits(self):
-        from utils.utils import fitModel
+        from core.experiment import fitModel
         with self.assertRaisesRegex(ValueError, "at least 2"):
             fitModel([[0.5], [0.4]], [1, 2], 2)
 

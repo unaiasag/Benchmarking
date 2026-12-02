@@ -1,0 +1,18 @@
+# Pilot on QMIO: 1 qubit, mu = 1, the depths of the IBM Miami/Phoenix 1q runs,
+# 50 circuits per depth to measure the QPU time per circuit.
+config:
+  platform: "qmio"
+  simulation_type: "real"
+  output_path: "platforms/qmio/results"
+  circuits_path: "platforms/qmio/circuits"
+  chunk_size: 100
+
+experiments:
+  - name: qmio_1q_pilot
+    params:
+      backend: "qmio"
+      qubits: 1
+      depths: [2, 35, 70, 100]
+      circuits_per_depth: 50
+      shots_per_circuit: 100
+      percents: [1.0]

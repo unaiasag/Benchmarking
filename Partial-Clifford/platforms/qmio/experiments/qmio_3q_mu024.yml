@@ -1,0 +1,29 @@
+# Run on 2026-11-28/29 (user decision): postponed on 2026-11-26, now run with
+# the calibration of 27-11 (only T1 changed with respect to 26-11, so the
+# interpolation below still holds). Readout resonators of 20, 21 and 24 are
+# far apart (>200 MHz), so no readout crosstalk like the one of 19-22.
+# PCRB on QMIO: 3 qubits, correction run after qmio_3q (mu = 0.27 gave
+# r = 0.1048, bootstrap sd 0.0046: above 0.1, so QuSquare step 5 asks for a
+# smaller mu). mu = 0.24 is interpolated between the three points of
+# 2026-11-26 on qubits 20-21-24 (0.2 -> 0.0715, 0.27 -> 0.1048, 0.7 -> 0.235):
+# predicted r = 0.090-0.100 (aim 0.095) with either the local or the global
+# slope, also if the device stays as at the end of qmio_3q (+0.005).
+# Same qubits (fixed layout), depths and statistics as qmio_3q, so that the
+# two runs are directly comparable. Transpile locally (qiskit-qmio).
+config:
+  platform: "qmio"
+  simulation_type: "real"
+  output_path: "platforms/qmio/results"
+  circuits_path: "platforms/qmio/circuits"
+  chunk_size: 100
+
+experiments:
+  - name: qmio_3q_mu024
+    params:
+      backend: "qmio"
+      qubits: 3
+      layout: [20, 21, 24]
+      depths: [2, 4, 8, 12, 16, 24, 32]
+      circuits_per_depth: 1000
+      shots_per_circuit: 100
+      percents: [0.24]

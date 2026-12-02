@@ -1,0 +1,27 @@
+# PCRB on QMIO: second batch of 11q at mu = 0.0055 (2026-12-01, user decision),
+# to reduce the error of qmio_11q_2026-11-30_23-47 (official r = 0.0842,
+# bootstrap sd 0.0225, NLS 0.103, chi2/dof 2.3; 2000 x 300). 2000 new random
+# circuits per depth (the circuit generation is not seeded), same layout,
+# depths and shots; the two batches are combined in the analysis (4000
+# circuits per depth, expected sd ~0.016). The adapted percent must land on
+# the same plateau as the first batch (adapted 0.014599, ~1.15 ECR per layer
+# executed): checked after transpiling. ~1.9 h of QPU (close to the 2 h job
+# limit: if the job stops, resubmit and it resumes from the checkpoint).
+# Transpiled locally with the calibration of 30-11.
+config:
+  platform: "qmio"
+  simulation_type: "real"
+  output_path: "platforms/qmio/results"
+  circuits_path: "platforms/qmio/circuits"
+  chunk_size: 100
+
+experiments:
+  - name: qmio_11q_b
+    params:
+      backend: "qmio"
+      qubits: 11
+      layout: [11, 12, 13, 15, 19, 20, 21, 24, 29, 30, 31]
+      depths: [1, 2, 4, 8, 12, 16]
+      circuits_per_depth: 2000
+      shots_per_circuit: 300
+      percents: [0.0055]

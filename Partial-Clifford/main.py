@@ -8,7 +8,7 @@ from rich.console import Console
 from rich.table import Table
 from datetime import datetime
 
-from utils.utils import *
+from core.experiment import *
 
 def readPlatformConfig(config):
     """
@@ -43,7 +43,7 @@ def readReferenceEvery(config):
     """
     'config.reference_every': benchmark circuits between two pairs of
     readout reference circuits (default 100; 0 disables them). See
-    birb_test/execution_plan.py.
+    core/execution_plan.py.
     """
     value = config.get("reference_every")
     if value is not None and not (isinstance(value, int) and not isinstance(value, bool) and value >= 0):

@@ -1,0 +1,23 @@
+# Example of a PCRB experiment on QMIO (CESGA).
+#   transpile: sbatch platforms/qmio/scripts/submit_transpile.sh platforms/qmio/experiments/qmio_example.yml
+#   run:       sbatch platforms/qmio/scripts/submit_run.sh platforms/qmio/experiments/qmio_example.yml
+config:
+  platform: "qmio"
+  simulation_type: "real"          # "real" (QPU) or "fake" (FakeQmio simulator)
+  output_path: "platforms/qmio/results"
+  circuits_path: "platforms/qmio/circuits"
+  chunk_size: 100                  # circuits per call; progress saved after each chunk
+  # qmio_calibrations_path: "/opt/cesga/qmio/hpc/calibrations"   # default: $QMIO_CALIBRATIONS
+
+experiments:
+  - name: qmio_7q
+    params:
+      backend: "qmio"
+      qubits: 7
+      depths: [2, 8, 16, 32]
+      circuits_per_depth: 1000
+      shots_per_circuit: 100
+      percents: [0.01, 0.02, 0.05]
+      # Same qubits for every percent (default true). A list of physical
+      # qubits can be given instead with 'layout: [..]'.
+      same_layout_for_all_percents: true

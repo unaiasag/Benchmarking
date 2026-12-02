@@ -45,7 +45,7 @@ class TestCircuitArchive(ExecutionCase):
         return folders[0]
 
     def test_manifest_written_by_run(self):
-        from utils.circuit_archive import MANIFEST, file_sha256
+        from core.circuit_archive import MANIFEST, file_sha256
         self.run_experiment()
         run = self.run_folder()
         manifest = json.load(open(os.path.join(run, MANIFEST)))
@@ -66,13 +66,13 @@ class TestCircuitArchive(ExecutionCase):
         self.assertFalse(glob.glob(os.path.join(run, "**", "*.pk"), recursive=True))
 
     def test_same_fingerprint_as_checkpoint(self):
-        from utils.circuit_archive import files_fingerprint
-        from birb_test.execution_checkpoint import files_fingerprint as reference
+        from core.circuit_archive import files_fingerprint
+        from core.execution_checkpoint import files_fingerprint as reference
         paths = sorted(glob.glob(os.path.join(self.circuits, "mu_1.0", "depth_*.pk")))
         self.assertEqual(files_fingerprint(paths), reference(paths))
 
     def test_archive_run(self):
-        from utils.circuit_archive import archive_run, CHECKSUMS
+        from core.circuit_archive import archive_run, CHECKSUMS
         self.run_experiment()
         run = self.run_folder()
         how = archive_run(run, circuits_folder=self.circuits)
@@ -98,10 +98,10 @@ class TestCircuitArchive(ExecutionCase):
             archive_run(run, circuits_folder=self.circuits)
 
     def test_copy_when_link_not_possible(self):
-        from utils import circuit_archive as A
+        from core import circuit_archive as A
         self.run_experiment()
         run = self.run_folder()
-        with mock.patch("utils.circuit_archive.os.link", side_effect=OSError("cross-device")):
+        with mock.patch("core.circuit_archive.os.link", side_effect=OSError("cross-device")):
             how = A.archive_run(run, circuits_folder=self.circuits)
         self.assertEqual(how, ["copy"] * 8)
         archived = os.path.join(run, "circuits", "mu_1.0", "depth_2.pk")
@@ -110,7 +110,7 @@ class TestCircuitArchive(ExecutionCase):
                          A.file_sha256(os.path.join(self.circuits, "mu_1.0", "depth_2.pk")))
 
     def test_different_circuits_are_not_archived(self):
-        from utils.circuit_archive import archive_run
+        from core.circuit_archive import archive_run
         self.run_experiment()
         run = self.run_folder()
         # circuits transpiled again with the same name: not the executed ones
@@ -124,7 +124,7 @@ class TestCircuitArchive(ExecutionCase):
         self.assertTrue(writable(run))
 
     def test_default_folder_and_command_line(self):
-        from utils import circuit_archive as A
+        from core import circuit_archive as A
         self.run_experiment()
         run = self.run_folder()
         # default: <circuits_root>/<experiment>, relative to the current folder
@@ -139,7 +139,7 @@ class TestCircuitArchive(ExecutionCase):
         self.assertTrue(os.path.isdir(os.path.join(run, "circuits", "mu_1.0")))
 
     def test_manifest_failure_keeps_results(self):
-        with mock.patch("utils.utils.write_manifest", side_effect=OSError("disk full")):
+        with mock.patch("core.experiment.write_manifest", side_effect=OSError("disk full")):
             self.run_experiment()
         run = self.run_folder()
         names = os.listdir(run)

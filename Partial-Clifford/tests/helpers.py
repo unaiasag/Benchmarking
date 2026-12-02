@@ -215,7 +215,7 @@ def make_cp(qubits=2, depths=(1, 2, 4), backend="fake_jakarta", sim_type="noisel
             percent=1.0, circuits_per_depth=6, shots=40, reference_tries=40,
             calibration_layers=40, **kwargs):
     """BiRBTestCP for tests (must be called inside OfflineIBM for platform 'ibm')."""
-    from birb_test import BiRBTestCP
+    from core.benchmark_cp import BiRBTestCP
     with quiet():
         return BiRBTestCP(qubits, list(depths), sim_type, "job", backend, "test-account",
                           circuits_per_depth, shots, percent,

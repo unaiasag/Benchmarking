@@ -144,7 +144,7 @@ class TestSearchReal(unittest.TestCase):
         from unittest import mock
         from qiskit.quantum_info import random_clifford as real_random_clifford
         import random as pyrandom
-        import birb_test.birb_test_cp as cp
+        import core.benchmark_cp as cp
 
         results = []
         for _ in range(2):

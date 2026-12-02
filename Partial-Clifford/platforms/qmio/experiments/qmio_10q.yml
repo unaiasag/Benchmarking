@@ -1,0 +1,33 @@
+# PCRB on QMIO: 10 qubits, full run. Pilot of 2026-11-28 (qmio_10q_pilot,
+# 150 x 1000, layout below): mu = 0.004 (0.67 ECR per layer in the executed
+# circuits) gives r = 0.089 +- 0.032 (weighted fit with all depths; bootstrap
+# 68% [0.058, 0.133]) with A = 0.028, and mu = 0.009 (1.75 ECR per layer)
+# gives r ~ 0.19. Interpolating in ECR per layer, r = 0.095 needs ~0.74 ECR
+# per layer, i.e. the plateau of mu = 0.004.
+# The circuit-to-circuit variance (sd 0.04-0.09 per circuit) dominates the
+# shot noise, so many circuits with few shots: the optimal number of shots per
+# circuit is ~280 (0.21 s per circuit without shots, 0.75 ms per shot).
+# 2000 x 300: ~0.43 s per circuit, ~1.5 h of QPU, expected r error ~0.010.
+# If the job reaches the 2 h limit of submit_run.sh, submit it again: it
+# resumes from the checkpoint.
+# Layout: tree 15-19-20-21-24-30, 30-29, 30-31-23-22 (qubit 31: SX fidelity
+# missing in the calibration, filled with the median; it works in the pilot).
+# Transpile locally (qiskit-qmio) with the latest calibration; if the run
+# happens after Monday 12:00 (weekly recalibration), transpile again.
+config:
+  platform: "qmio"
+  simulation_type: "real"
+  output_path: "platforms/qmio/results"
+  circuits_path: "platforms/qmio/circuits"
+  chunk_size: 100
+
+experiments:
+  - name: qmio_10q
+    params:
+      backend: "qmio"
+      qubits: 10
+      layout: [15, 19, 20, 21, 22, 23, 24, 29, 30, 31]
+      depths: [1, 2, 4, 8, 12, 16]
+      circuits_per_depth: 2000
+      shots_per_circuit: 300
+      percents: [0.004]

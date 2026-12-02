@@ -6,8 +6,11 @@ qmio_access.local
 
 # Experiment results, circuits and figures are archived in Zenodo, not in git
 # (the last version with them in git is the tag results-in-git)
-/experiments_results/
 GHZ-State-Generation/*/experiment_results/
+Partial-Clifford/platforms/*/results/
+Partial-Clifford/platforms/*/circuits/
+Partial-Clifford/platforms/*/figures/
+# Default output folders of main.py when a YAML does not set them
 Partial-Clifford/experiments_results/
 Partial-Clifford/transpiled_circuits/
 Partial-Clifford/images_results/

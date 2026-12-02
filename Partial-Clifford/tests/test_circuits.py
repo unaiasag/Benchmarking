@@ -222,7 +222,7 @@ class TestPreparedCircuits(unittest.TestCase):
                     self.assertIn(qargs, target[name], f"{name}{qargs} not native")
 
     def test_measured_metrics_match_circuits(self):
-        from birb_test.birb_test import count_2q_gates
+        from core.benchmark import count_2q_gates
         measured = self.config["measured_2q_per_depth"]
         for depth in (1, 2, 4):
             _, _, _, circuits, _ = self._load(depth)

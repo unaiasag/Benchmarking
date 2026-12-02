@@ -26,7 +26,7 @@ EXEC = TOTAL + 4   # plus a pair of readout references at the start and at the e
 
 
 def prepare_template():
-    from utils import utils as U
+    from core import experiment as U
     seed(61)
     folder = tempfile.mkdtemp()
     experiment = os.path.join(folder, "exp")
@@ -59,7 +59,7 @@ class ExecutionCase(unittest.TestCase):
 
     def run_experiment(self, env=None, execution_mode="job", chunk_size=None, percents=PERCENTS,
                        reference_every=None):
-        from utils import utils as U
+        from core import experiment as U
         env = env or OfflineIBM()
         with env, quiet():
             U.runExperiment(sim_type="real", execution_mode=execution_mode,
@@ -103,7 +103,7 @@ class TestSingleJob(ExecutionCase):
         names = os.listdir(os.path.join(self.out, folders[0]))
         for prefix in ("results_", "counts_", "qubit_properties_", "Fit_curve_"):
             self.assertTrue(any(n.startswith(prefix) for n in names), prefix)
-        from birb_test.execution_checkpoint import ExecutionCheckpoint
+        from core.execution_checkpoint import ExecutionCheckpoint
         state = json.load(open(os.path.join(self.circuits, "mu_1.0", ExecutionCheckpoint.FILENAME)))
         self.assertTrue(state["saved_in"].startswith(folders[0] + os.sep + "results_"))
 
@@ -191,7 +191,7 @@ class TestCheckpoint(ExecutionCase):
         self.assertEqual(info["chunk_size"], 5)
 
     def test_resume_after_interruption(self):
-        from birb_test.execution_checkpoint import ExecutionCheckpoint
+        from core.execution_checkpoint import ExecutionCheckpoint
         with self.assertRaisesRegex(RuntimeError, "simulated interruption"):
             self.run_experiment(OfflineIBM(fail_after_jobs=2), chunk_size=5)
         self.assertEqual(glob.glob(os.path.join(self.out, "*", "results_*")), [])
@@ -227,7 +227,7 @@ class TestCheckpoint(ExecutionCase):
         self.assertEqual(env.jobs, [5, 5, 5, 5, 2])
 
     def test_new_execution_after_saved_results(self):
-        from birb_test.execution_checkpoint import ExecutionCheckpoint
+        from core.execution_checkpoint import ExecutionCheckpoint
         self.run_experiment()
         state = json.load(open(os.path.join(self.circuits, "mu_1.0", ExecutionCheckpoint.FILENAME)))
         self.assertIn("results_", state["saved_in"])
@@ -247,7 +247,7 @@ class TestCheckpoint(ExecutionCase):
             self.run_experiment(chunk_size=5)
 
     def test_checkpoint_unit(self):
-        from birb_test.execution_checkpoint import ExecutionCheckpoint
+        from core.execution_checkpoint import ExecutionCheckpoint
         folder = tempfile.mkdtemp()
         cp = ExecutionCheckpoint(folder)
         cp.load_or_start({"a": 1})
@@ -270,13 +270,13 @@ class TestCheckpoint(ExecutionCase):
 class TestPercentFolders(ExecutionCase):
 
     def test_folder_names(self):
-        from utils.utils import percentFolder
+        from core.experiment import percentFolder
         self.assertEqual(sorted(os.listdir(self.circuits)), ["mu_0.5", "mu_1.0"])
         self.assertTrue(percentFolder("x", 0.015).endswith("mu_0.015"))
         self.assertNotEqual(percentFolder("x", 0.01), percentFolder("x", 0.015))
 
     def test_legacy_folder(self):
-        from utils.utils import resolvePercentFolder
+        from core.experiment import resolvePercentFolder
         legacy = os.path.join(self.work, "legacy")
         shutil.copytree(os.path.join(self.circuits, "mu_1.0"), legacy)
         with quiet():
@@ -287,7 +287,7 @@ class TestPercentFolders(ExecutionCase):
             self.run_experiment(percents=[0.5])
 
     def test_missing(self):
-        from utils.utils import resolvePercentFolder
+        from core.experiment import resolvePercentFolder
         with self.assertRaises(FileNotFoundError):
             resolvePercentFolder(os.path.join(self.work, "nothing"), 0.5)
 

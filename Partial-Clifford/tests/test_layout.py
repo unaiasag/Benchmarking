@@ -38,7 +38,7 @@ def scoring_circuits(t, n=10):
 class TestHelpers(unittest.TestCase):
 
     def test_restricted_target(self):
-        from birb_test.birb_test import restricted_target
+        from core.benchmark import restricted_target
         with OfflineIBM():
             t = make_cp(qubits=3, backend="fake_jakarta")
         target = t.backend.target
@@ -50,7 +50,7 @@ class TestHelpers(unittest.TestCase):
         self.assertEqual(sub["sx"][(1,)].error, target["sx"][(1,)].error)
 
     def test_log_success_probability(self):
-        from birb_test.birb_test import log_success_probability
+        from core.benchmark import log_success_probability
         with OfflineIBM():
             t = make_cp(qubits=2, backend="fake_jakarta")
         target = t.backend.target
@@ -77,7 +77,7 @@ class TestSelection(unittest.TestCase):
         cls.selection = cls.t.layout_selection
 
     def test_connected_and_best(self):
-        from birb_test.birb_test import is_connected_subset
+        from core.benchmark import is_connected_subset
         self.assertEqual(len(self.layout), 4)
         self.assertTrue(is_connected_subset(self.t.backend, self.layout))
         self.assertEqual(self.selection["method"], "best_candidate")
@@ -106,7 +106,7 @@ class TestSelection(unittest.TestCase):
         t.layout_selection = {}   # normally filled by _selectTranspileLayout before the fallback
         with quiet():
             layout = t._vf2SearchLayout(scoring_circuits(t))
-        from birb_test.birb_test import is_connected_subset
+        from core.benchmark import is_connected_subset
         self.assertTrue(is_connected_subset(t.backend, layout))
         self.assertEqual(t.layout_selection["method"], "vf2_search")
         self.assertGreater(t.layout_selection["log_success_probability"], -math.inf)
@@ -152,7 +152,7 @@ class TestSharedLayout(unittest.TestCase):
     """prepareExperiment: every percent of an experiment on the same qubits."""
 
     def prepare(self, folder=None, percents=(1.0, 0.4), **kwargs):
-        from utils import utils as U
+        from core import experiment as U
         folder = folder or tempfile.mkdtemp()
         with OfflineIBM(), quiet():
             U.prepareExperiment(user="x", sim_type="noiseless", execution_mode="job",
@@ -193,7 +193,7 @@ class TestSharedLayout(unittest.TestCase):
         self.assertEqual(c["mu_0.4"]["layout"], first["mu_1.0"]["layout"])
         self.assertIn("percent=1.0", c["mu_0.4"]["layout_selection"]["source"])
         # different settings: prepared again
-        from utils.utils import preparedPercent
+        from core.experiment import preparedPercent
         self.assertIsNone(preparedPercent(os.path.join(folder, "mu_1.0"), 1.0, 3, [1, 2], 5))
         self.assertIsNone(preparedPercent(os.path.join(folder, "mu_1.0"), 1.0, 3, [1, 2, 4], 4))
         self.assertIsNotNone(preparedPercent(os.path.join(folder, "mu_1.0"), 1.0, 3, [1, 2], 4))

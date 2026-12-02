@@ -1,0 +1,27 @@
+# PCRB on QMIO: 7 qubits, pilot with two mu in one job (same qubits, same
+# conditions, one submission). Today the only connected 7-qubit region of
+# QMIO is the line 15-19-20-21-24-30-29 (qubits 0, 6, 12, 26, 31 have SX error
+# 1; 28 is worse than 15). FakeQmio with the missing T2 of 29/30 filled in
+# (67/50 us) gives r = 0.034 at mu = 0.02 and 0.087 at mu = 0.04, and the real
+# device was 2.3-2.5 times worse than FakeQmio in 3q, so r = 0.095 is expected
+# near mu = 0.02-0.025; 0.015 and 0.03 bracket it with margin. SPAM is large
+# (A ~ 0.17, readout of 15 and 19), so the IBM depths [2, 8, 16, 32] would leave
+# d = 32 unresolved: [2, 4, 6, 8, 12, 16] gives the best precision (Monte
+# Carlo: r sd ~0.013 with 200 circuits, ~0.006 with 1000).
+# Transpile locally (qiskit-qmio) the same day as the run, after 12:00.
+config:
+  platform: "qmio"
+  simulation_type: "real"
+  output_path: "platforms/qmio/results"
+  circuits_path: "platforms/qmio/circuits"
+  chunk_size: 100
+
+experiments:
+  - name: qmio_7q_pilot
+    params:
+      backend: "qmio"
+      qubits: 7
+      depths: [2, 4, 6, 8, 12, 16]
+      circuits_per_depth: 200
+      shots_per_circuit: 100
+      percents: [0.015, 0.03]

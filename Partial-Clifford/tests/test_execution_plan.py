@@ -1,5 +1,5 @@
 """
-Execution plan of the prepared circuits (birb_test/execution_plan.py):
+Execution plan of the prepared circuits (core/execution_plan.py):
 interleaved depths and readout reference circuits, and how run() uses them
 (counts back in depth order, positions, references, drift warnings).
 """
@@ -47,7 +47,7 @@ def fingerprint_counts(circuits, shots):
 class TestPlanUnits(unittest.TestCase):
 
     def test_round_robin(self):
-        from birb_test.execution_plan import interleaved_order
+        from core.execution_plan import interleaved_order
         self.assertEqual(interleaved_order([2, 2, 2]),
                          [(0, 0), (1, 0), (2, 0), (0, 1), (1, 1), (2, 1)])
         # a depth with fewer circuits drops out
@@ -55,7 +55,7 @@ class TestPlanUnits(unittest.TestCase):
         self.assertEqual(interleaved_order([]), [])
 
     def test_every_stretch_is_balanced(self):
-        from birb_test.execution_plan import interleaved_order
+        from core.execution_plan import interleaved_order
         sizes = [1000] * 5
         order = interleaved_order(sizes)
         self.assertEqual(sorted(order), sorted((d, i) for d in range(5) for i in range(1000)))
@@ -64,7 +64,7 @@ class TestPlanUnits(unittest.TestCase):
             self.assertEqual([depths.count(d) for d in range(5)], [20] * 5)
 
     def test_plan_with_references(self):
-        from birb_test.execution_plan import execution_plan
+        from core.execution_plan import execution_plan
         plan = execution_plan([3, 3], reference_every=4)
         kinds = ["R" if e[0] == "reference" else "C" for e in plan]
         self.assertEqual("".join(kinds), "RRCCCCRRCCRR")
@@ -73,7 +73,7 @@ class TestPlanUnits(unittest.TestCase):
         self.assertEqual(len(execution_plan([1000] * 5, 100)), 5000 + 2 * 51)
 
     def test_reference_circuits(self):
-        from birb_test.execution_plan import reference_circuits, measured_qubits
+        from core.execution_plan import reference_circuits, measured_qubits
         from qiskit_ibm_runtime.fake_provider import FakeJakartaV2
         backend = FakeJakartaV2()
         qc = QuantumCircuit(2)
@@ -96,14 +96,14 @@ class TestPlanUnits(unittest.TestCase):
         self.assertEqual(ideal_counts([ref1], 10)[0], {"11": 10})
 
     def test_readout_probabilities_bit_order(self):
-        from birb_test.execution_plan import readout_probabilities
+        from core.execution_plan import readout_probabilities
         # clbit 0 is the rightmost character: clbit 0 always reads 1, clbit 1 half of the time
         counts = {"01": 50, "11": 50}
         self.assertEqual(readout_probabilities(counts, 1, 2), [1.0, 0.5])
         self.assertEqual(readout_probabilities(counts, 0, 2), [0.0, 0.5])
 
     def test_readout_summary_and_drift_warning(self):
-        from birb_test.execution_plan import execution_plan, readout_summary
+        from core.execution_plan import execution_plan, readout_summary
         plan = execution_plan([2, 2], reference_every=2)
         counts, done, n = [], [], 0
         drift = iter([{"0": 100}, {"1": 95, "0": 5}, {"0": 80, "1": 20}, {"1": 95, "0": 5},
@@ -205,7 +205,7 @@ class TestInterleavedRun(ExecutionCase):
 
     def test_old_checkpoint_order_is_not_resumed(self):
         """A checkpoint written with another order or references raises an error."""
-        from birb_test.execution_checkpoint import ExecutionCheckpoint
+        from core.execution_checkpoint import ExecutionCheckpoint
         with self.assertRaises(RuntimeError):
             self.run_experiment(OfflineIBM(fail_after_jobs=1), chunk_size=5, percents=[1.0])
         with self.assertRaisesRegex(RuntimeError, "different circuits or settings"):

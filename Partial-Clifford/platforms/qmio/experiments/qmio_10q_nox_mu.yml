@@ -1,0 +1,42 @@
+# PCRB on QMIO: 10 qubits without readout collisions, two larger mu
+# (2026-11-30). Pilot of qmio_10q_nox (first 25 min, 523 circuits per depth,
+# mu = 0.004, 0.75 ECR per layer): clean decay, A = 0.042, r = 0.047 +- 0.010
+# (bootstrap), all ten qubits alive and no readout crosstalk, so mu = 0.004
+# is far below the QuSquare window. The first 10q run (r = 0.0895) was
+# inflated by the 19-22 crosstalk.
+# r per ECR per layer: 0.063 here, 0.065-0.070 in the three 3q runs, so the
+# window [0.09, 0.10] needs ~1.35-1.6 ECR per layer. The reference metric
+# grows ~linearly with mu (0.76 at mu = 0.004, 1.80 at 0.009 on the first
+# layout): mu = 0.0065 -> ~1.25-1.3 ECR per layer (r ~ 0.08) and
+# mu = 0.008 -> ~1.55-1.6 (r ~ 0.10), bracketing the window.
+# 1000 x 300 per mu (A is twice that of the first 10q run, so half the
+# circuits give a similar error; ~40 min per mu, both in one job < 2 h).
+# Same layout as qmio_10q_nox. Transpiled locally with the calibration of 30-11.
+# Transpiled (30-11): both references fall inside jumps of the metric (the
+# plateaus of the 10q layer are ~0.72, 1.13, 1.55 and 2.15 2Q per layer at
+# adapted 1/60, 1/59, 1/58 and above); closest sides:
+#   mu = 0.0065 -> adapted 0.016808, 1.03 ECR per layer executed (r ~ 0.067)
+#   mu = 0.008  -> adapted 0.017095, 1.40 ECR per layer executed (r ~ 0.09)
+# The next plateau (~1.9 ECR per layer executed) would give r ~ 0.12-0.13.
+# Run mu = 0.008 first (the candidate for the window, ~45 min); mu = 0.0065 is
+# transpiled too and can be run later by putting it in "percents".
+# Result of mu = 0.008 (two batches of 1000, qmio_10q_nox_mu_2026-11-30_15-22
+# and qmio_10q_nox_mu008b_2026-11-30_19-17, combined): r = 0.1048 +- 0.0096,
+# above 0.1, so mu = 0.0065 (the plateau just below) is run next.
+config:
+  platform: "qmio"
+  simulation_type: "real"
+  output_path: "platforms/qmio/results"
+  circuits_path: "platforms/qmio/circuits"
+  chunk_size: 100
+
+experiments:
+  - name: qmio_10q_nox_mu
+    params:
+      backend: "qmio"
+      qubits: 10
+      layout: [11, 12, 15, 19, 20, 21, 24, 29, 30, 31]
+      depths: [1, 2, 4, 8, 12, 16]
+      circuits_per_depth: 1000
+      shots_per_circuit: 300
+      percents: [0.0065]

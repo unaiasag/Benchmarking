@@ -1,0 +1,17 @@
+
+config:
+  user: "unai"
+  simulation_type: "real"
+  execution_mode: "session"
+  output_path: "platforms/ibm/results"
+  circuits_path: "platforms/ibm/circuits"
+
+experiments:
+  - name: ibm_fez_1q
+    params:
+      backend: "ibm_fez"
+      qubits: 1
+      depths: [100, 150, 220]
+      circuits_per_depth: 1000
+      shots_per_circuit: 1000
+      percents: [1.0]

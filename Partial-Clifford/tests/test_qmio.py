@@ -20,7 +20,7 @@ from qiskit import QuantumCircuit
 class TestCalibrationFiles(unittest.TestCase):
 
     def test_latest_and_date(self):
-        from birb_test.backends_qmio import latest_calibration_file, calibration_date
+        from platforms.qmio.platform import latest_calibration_file, calibration_date
         folder = tempfile.mkdtemp()
         write_qmio_calibration(folder, "2026_01_01__00_00_00")
         newest = write_qmio_calibration(folder, "2026_03_02__10_20_30")
@@ -31,7 +31,7 @@ class TestCalibrationFiles(unittest.TestCase):
         self.assertIsNone(calibration_date("other.json"))
 
     def test_missing(self):
-        from birb_test.backends_qmio import latest_calibration_file
+        from platforms.qmio.platform import latest_calibration_file
         with self.assertRaises(FileNotFoundError):
             latest_calibration_file(tempfile.mkdtemp())
         with self.assertRaises(FileNotFoundError):
@@ -46,7 +46,7 @@ class TestQmioPlatform(unittest.TestCase):
         self.file = write_qmio_calibration(self.folder, "2026_01_01__00_00_00", readout_error=0.05)
 
     def platform(self, sim_type="fake"):
-        from birb_test.backends import make_platform
+        from core.platform import make_platform
         with quiet():
             return make_platform("qmio", "qmio", sim_type, "job", None,
                                  calibrations_path=self.folder)
@@ -125,7 +125,7 @@ class TestMissingCalibrationData(unittest.TestCase):
         self.data = data
 
     def platform(self, sim_type):
-        from birb_test.backends import make_platform
+        from core.platform import make_platform
         with quiet():
             return make_platform("qmio", "qmio", sim_type, "job", None,
                                  calibrations_path=self.folder)
@@ -169,7 +169,7 @@ class TestMissingCalibrationData(unittest.TestCase):
     def test_nothing_missing(self):
         folder = tempfile.mkdtemp()
         write_qmio_calibration(folder, "2026_01_01__00_00_00")
-        from birb_test.backends import make_platform
+        from core.platform import make_platform
         with quiet():
             p = make_platform("qmio", "qmio", "real", "job", None, calibrations_path=folder)
         self.assertIsNone(p.calibration_info()["missing_data_filled"])
@@ -177,13 +177,13 @@ class TestMissingCalibrationData(unittest.TestCase):
 
 @unittest.skipUnless(has_qmiotools(), "qmiotools is not installed")
 class TestQmioEndToEnd(unittest.TestCase):
-    """transpile + run on FakeQmio through utils, as main.py does."""
+    """transpile + run on FakeQmio through core.experiment, as main.py does."""
 
     @classmethod
     def setUpClass(cls):
         import matplotlib
         matplotlib.use("Agg")
-        from utils import utils as U
+        from core import experiment as U
         seed(71)
         cls.work = tempfile.mkdtemp()
         cls.cal = os.path.join(cls.work, "calibrations")
@@ -267,7 +267,7 @@ class TestQmioEndToEnd(unittest.TestCase):
 
     def test_circuit_manifest_and_archive(self):
         import shutil, stat
-        from utils.circuit_archive import MANIFEST, archive_run
+        from core.circuit_archive import MANIFEST, archive_run
         run = glob.glob(os.path.join(self.out, "*", MANIFEST))[0]
         manifest = json.load(open(run))
         self.assertEqual([e["subfolder"] for e in manifest["percents"]], ["mu_1.0", "mu_0.4"])
