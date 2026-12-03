@@ -3,8 +3,6 @@ import json
 import pickle
 import numpy as np
 import matplotlib.pyplot as plt
-import statistics
-from scipy.optimize import lsq_linear
 from rich import print
 from rich.panel import Panel
 from rich.console import Console
@@ -15,6 +13,7 @@ from datetime import datetime
 from core.benchmark_cp import BiRBTestCP
 from core.benchmark import FORMAT_VERSION
 from core.circuit_archive import write_manifest, MANIFEST
+from core.fit import official_fit, add_uncertainty, summary_line
 
 # seaborn is only used for the style and colours of the plots; it is optional
 # (it may not be available on every cluster, e.g. QMIO)
@@ -225,10 +224,10 @@ def plotEvolutionPercent(results_per_percent,
         plt.show()
 
 def fitModel(results_per_depth, valid_depths, n, sem_factor=3.0, min_resolved_depths=3,
-             decay_check=0.5, show=False):
+             decay_check=0.5, show=False, uncertainty=False):
 
     """
-    Given the results of a test, fits an exponential model to the data.
+    Official fit of a result (see core/fit.py for the details).
 
     Point selection (the same rule for every experiment, old or new):
         1. A depth is resolved if its mean is positive and at least
@@ -242,7 +241,10 @@ def fitModel(results_per_depth, valid_depths, n, sem_factor=3.0, min_resolved_de
            With fewer than 2 there is no fit (NaN).
         4. A warning is given if the mean of the largest depth is above
            decay_check: the decay is not sampled enough (add larger depths).
-    Whether the decay is exponential is not used to select points.
+    log(mean) is fitted with a straight line in the depth, without weights,
+    with the bounds A <= 1 and p <= 1; fit_info records the active bounds and
+    the chi2 of the exponential model on the depths used (a rejection is only
+    flagged). Whether the decay is exponential is not used to select points.
 
     Args:
         results_per_depth (list[list[float]]): List of results for each
@@ -263,6 +265,9 @@ def fitModel(results_per_depth, valid_depths, n, sem_factor=3.0, min_resolved_de
 
         show (bool): If true, plot the regression
 
+        uncertainty (bool): If true, also the bootstrap error of r and the
+                            nonlinear fit (core/fit.py, add_uncertainty)
+
     Returns:
         A_fit (float): Estimated SPAM (State Preparation and Measurement)
                        error of the model.
@@ -274,82 +279,31 @@ def fitModel(results_per_depth, valid_depths, n, sem_factor=3.0, min_resolved_de
         mean_per_depth (list[float]): Mean of the results for each depth.
 
         fit_info (dict): Means, SEMs, resolved depths, depths used and
-                         excluded, reliability flag and warnings.
+                         excluded, reliability flag, bounds, goodness of fit,
+                         warnings (and bootstrap and nonlinear fit if
+                         uncertainty).
     """
-
-    mean_per_depth = []
-    sem_per_depth = []
-    for depth, depth_results in zip(valid_depths, results_per_depth):
-        if len(depth_results) < 2:
-            raise ValueError(f"Depth {depth} has {len(depth_results)} circuit(s): "
-                             f"at least 2 are needed to compute its SEM")
-        mean_per_depth.append(float(statistics.mean(depth_results)))
-        sem_per_depth.append(float(statistics.stdev(depth_results) / np.sqrt(len(depth_results))))
-
-    resolved = [bool(m > 0 and m >= sem_factor * e) for m, e in zip(mean_per_depth, sem_per_depth)]
-
-    # Increasing depth; stop at the first depth that is not resolved
-    order = sorted(range(len(valid_depths)), key=lambda i: valid_depths[i])
-    used = []
-    for i in order:
-        if not resolved[i]:
-            break
-        used.append(i)
-    depths_used = [valid_depths[i] for i in used]
-    depths_excluded = [valid_depths[i] for i in order if i not in used]
-
-    warnings_list = []
-    reliable = len(used) >= min_resolved_depths
-    if not reliable:
-        warnings_list.append(f"only {len(used)} resolved depth(s) {depths_used} "
-                             f"(minimum {min_resolved_depths}): the fit is not reliable")
-    largest = order[-1] if order else None
-    if largest is not None and mean_per_depth[largest] > decay_check:
-        warnings_list.append(f"the mean at the largest depth ({valid_depths[largest]}) is "
-                             f"{mean_per_depth[largest]:.3f} > {decay_check}: the decay is not "
-                             f"sampled enough, add larger depths")
-
-    if len(used) >= 2:
-        x = np.array(depths_used, dtype=float)
-        y = np.log([mean_per_depth[i] for i in used])
-        A = np.vstack([x, np.ones_like(x)]).T
-        res = lsq_linear(A, y, bounds=([-np.inf, -np.inf], [0, 0]))
-        logP_fit, logA_fit = res.x
-        A_fit = float(np.exp(logA_fit))
-        p_fit = float(np.exp(logP_fit))
-    else:
-        warnings_list.append("fewer than 2 resolved depths: no fit")
-        logP_fit = logA_fit = A_fit = p_fit = float("nan")
-
-    for w in warnings_list:
+    fit_info = official_fit(results_per_depth, valid_depths, n, sem_factor,
+                            min_resolved_depths, decay_check)
+    if uncertainty:
+        add_uncertainty(fit_info, [[list(v)] for v in results_per_depth], n)
+    for w in fit_info["warnings"]:
         print(f"[yellow][WARNING] fit: {w}[/yellow]")
 
+    A_fit, p_fit = fit_info["A_fit"], fit_info["p_fit"]
+    mean_infidelity = fit_info["mean_infidelity"]
+    mean_per_depth = fit_info["mean_per_depth"]
+    depths_used = fit_info["depths_used"]
+
     # Plot linear
-    if show and len(used) >= 2:
+    if show and len(depths_used) >= 2:
         m_fit = np.linspace(min(depths_used), max(depths_used), 200)
-        f_fit = [logA_fit + logP_fit * m for m in m_fit]
+        f_fit = [np.log(A_fit) + np.log(p_fit) * m for m in m_fit]
         plt.plot(m_fit, f_fit)
-        plt.scatter(depths_used, np.log([mean_per_depth[i] for i in used]), color='red', s=40, zorder=4)
+        plt.scatter(depths_used,
+                    np.log([mean_per_depth[valid_depths.index(d)] for d in depths_used]),
+                    color='red', s=40, zorder=4)
         plt.show()
-
-    mean_infidelity = float(((4**n- 1) / 4**n) * (1 - p_fit))
-
-    fit_info = {
-        "rule": "mean > 0 and mean >= sem_factor*SEM; truncated at the first unresolved depth",
-        "sem_factor": sem_factor,
-        "min_resolved_depths": min_resolved_depths,
-        "depths": list(valid_depths),
-        "mean_per_depth": mean_per_depth,
-        "sem_per_depth": sem_per_depth,
-        "resolved": resolved,
-        "depths_used": depths_used,
-        "depths_excluded": depths_excluded,
-        "reliable": reliable,
-        "warnings": warnings_list,
-        "A_fit": A_fit,
-        "p_fit": p_fit,
-        "mean_infidelity": mean_infidelity,
-    }
 
     return A_fit, p_fit, mean_infidelity, mean_per_depth, fit_info
 
@@ -503,7 +457,8 @@ def runExperiment(user, sim_type, execution_mode, circuits_folder, output_folder
             mean_infidelity,
             mean_per_depth,
             fit_info
-        ) = fitModel(results, valid_depths, qubits)
+        ) = fitModel(results, valid_depths, qubits, uncertainty=True)
+        print(f"percent {percent}: {summary_line(fit_info)}")
         fit_per_percent.append(fit_info)
 
         infidelities_per_percent.append(mean_infidelity)

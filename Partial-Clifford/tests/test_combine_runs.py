@@ -83,23 +83,6 @@ class TestCombineRuns(unittest.TestCase):
         self.assertEqual(result["combined_from"][0]["results_sha256"], sha)
         self.assertEqual(result["combined_from"][1]["circuits_per_depth"], [200] * len(DEPTHS))
 
-    def test_rule_fit_matches_fitModel(self):
-        from core.combine_runs import rule_fit, _means_sems
-        from core.experiment import fitModel
-        cases = [self.v1, synthetic_values(self.rng, 0.05, 0.6, 100)]   # second one truncates
-        for values in cases:
-            means, sems = _means_sems(values)
-            r, A, used, reliable = rule_fit(means, sems, DEPTHS, 3)
-            with quiet():
-                A2, _, r2, _, info = fitModel(values, DEPTHS, 3)
-            self.assertEqual(used, info["depths_used"])
-            self.assertEqual(reliable, info["reliable"])
-            if np.isnan(r2):
-                self.assertTrue(np.isnan(r))
-            else:
-                self.assertAlmostEqual(r, r2, places=12)
-                self.assertAlmostEqual(A, A2, places=12)
-
     def test_compatibility_of_two_batches(self):
         result = self.combine(self.run1, self.run2)
         comp = result["compatibility"]
@@ -108,16 +91,16 @@ class TestCombineRuns(unittest.TestCase):
         self.assertEqual(comp["dof"], len(DEPTHS))
         self.assertTrue(0 <= comp["p_value"] <= 1)
         # the batches differ in A, not in p: the common-p fit recovers p
-        nl = result["nonlinear_fit"]["common_p_one_A_per_batch"]
+        nl = result["fit"]["nonlinear_fit"]["common_p_one_A_per_batch"]
         self.assertAlmostEqual(nl["r"], (63 / 64) * (1 - 0.92), delta=0.03)
         self.assertEqual(len(nl["A_per_batch"]), 2)
 
-    def test_bootstrap_is_reproducible(self):
-        from core.combine_runs import load_run, bootstrap
-        runs = [load_run(self.run1), load_run(self.run2)]
-        a = bootstrap(runs, 3, resamples=100, seed=3)
-        b = bootstrap(runs, 3, resamples=100, seed=3)
+    def test_bootstrap_within_batches_is_reproducible(self):
+        a = self.combine(self.run1, self.run2, plots=False)["fit"]["bootstrap"]
+        shutil.rmtree(self.out)
+        b = self.combine(self.run1, self.run2, plots=False)["fit"]["bootstrap"]
         self.assertEqual(a, b)
+        self.assertIn("batch", a["resampling"])
         self.assertEqual(a["valid_fraction"], 1.0)
 
     def test_incompatible_batches_are_rejected(self):

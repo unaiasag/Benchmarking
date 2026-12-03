@@ -21,6 +21,8 @@ Partial-Clifford/
 │   ├── execution_checkpoint.py  # chunked execution that resumes after an interruption
 │   ├── experiment.py       # workflow: prepare, run, fit, plots and saved files
 │   ├── circuit_archive.py  # manifest and archive of the executed circuits
+│   ├── fit.py              # official fit, goodness of fit, bootstrap error, nonlinear check
+│   ├── reanalyze.py        # fit and uncertainty of existing results (no new execution)
 │   ├── combine_runs.py     # combination of batches of the same experiment
 │   └── platform.py         # Platform interface and make_platform()
 ├── platforms/
@@ -107,6 +109,37 @@ checks them against the manifest and places them in `<name>_<date>/circuits/`
 (hard links, so they take no extra space), writes `SHA256SUMS` and makes the
 execution folder read-only (`--circuits <folder>` if the experiment folder was
 renamed). For QMIO, `sync_qmio.sh results` does this automatically.
+
+
+### Fit and its uncertainty
+
+The official fit is the same for every result: the depths with mean ≥ 3·SEM
+(truncated at the first unresolved one) and a straight line fitted to
+log(mean) without weights, with the bounds A ≤ 1 and p ≤ 1;
+r = (4^N − 1)/4^N · (1 − p). `fit_per_percent` in the results stores, besides
+r, A and p (see `core/fit.py`):
+
+- `bounds_active`: which bound is active in the fit (with a warning).
+- `goodness_of_fit`: χ² of the exponential model on the depths used and its
+  p-value; a rejection (p < 0.01) is only flagged and reported, r is not
+  changed.
+- `bootstrap`: the official rule applied to 2000 resamples of the circuits
+  (with replacement, within each depth; seed 5, stored): standard deviation of
+  r, 68 % and 95 % intervals, and the fraction of resamples with r ≤ 0.1 and in
+  the window [0.09, 0.1]. It reuses the measured value of every circuit (no new
+  execution) and gives the statistical error only.
+- `nonlinear_fit`: weighted fit of A·p^d over all the depths, with the same
+  bounds, as a check of the sensitivity to the fit method; a warning is given
+  when it and the official r fall on different sides of 0.1.
+
+For results that already exist (nothing is modified):
+
+```bash
+python -m core.reanalyze <results>/<run> [<results>/combined/<name> ...] --output platforms/<platform>/analysis
+```
+
+writes `analysis_<name>.json` per result, with the recomputed official fit (and
+whether it matches the stored r), its uncertainty and the warnings.
 
 
 ### Combining batches

@@ -11,7 +11,8 @@ Each results_*.json already stores the expected value of every circuit
 those lists depth by depth and applying the official fit (fitModel: the same
 point-selection rule as any execution).
 
-Also reported, to judge the combination:
+Also reported, to judge the combination (fit and uncertainty from
+core/fit.py, the same as for a single execution):
     - the fit of each batch (as stored in its results file);
     - compatibility of the batches: at every depth, chi2 of the batch means
       around their weighted mean (for two batches, the sum of the squared
@@ -25,7 +26,7 @@ Also reported, to judge the combination:
 Command line, from Partial-Clifford:
 
     python -m core.combine_runs <run folder> <run folder> [...] --output <new folder>
-                                [--percent P] [--bootstrap 4000] [--seed 5] [--no-plots]
+                                [--percent P] [--bootstrap 2000] [--seed 5] [--no-plots]
     python -m core.combine_runs --plot <combined folder>     # redraw the figures
 
 The output folder must not exist (nothing is overwritten). It receives
@@ -43,14 +44,14 @@ import os
 import sys
 
 import numpy as np
-from scipy.optimize import curve_fit, lsq_linear
 from scipy.stats import chi2 as chi2_distribution
 
-from core.benchmark import FORMAT_VERSION
+from core.fit import (fit_with_uncertainty, summary_line, R_THRESHOLD, BOOTSTRAP_RESAMPLES,
+                      BOOTSTRAP_SEED)
 
-# Reference values of QuSquare for the probabilities reported by the bootstrap
-R_THRESHOLD = 0.1
-R_WINDOW = 0.01
+# Version of the format of the files (the same as core/benchmark.py, which
+# is not imported here so that this module runs without Qiskit)
+FORMAT_VERSION = 2
 
 
 def _sha256(path):
@@ -59,10 +60,6 @@ def _sha256(path):
         for block in iter(lambda: f.read(1 << 20), b""):
             h.update(block)
     return h.hexdigest()
-
-
-def _infidelity(p, n):
-    return ((4**n - 1) / 4**n) * (1 - p)
 
 
 def load_run(run_folder, percent=None):
@@ -176,37 +173,6 @@ def check_compatible(runs):
         raise ValueError("two executions ran the same circuits: they are not independent batches")
 
 
-def rule_fit(means, sems, depths, n, sem_factor=3.0, min_resolved_depths=3):
-    """
-    The point-selection rule and fit of fitModel (core/experiment.py) on
-    precomputed means and SEMs (fast, for the bootstrap). Checked against
-    fitModel in the tests.
-
-    Returns:
-        tuple: (r, A, depths used, reliable); r = NaN with fewer than 2 points
-    """
-    order = sorted(range(len(depths)), key=lambda i: depths[i])
-    used = []
-    for i in order:
-        if not (means[i] > 0 and means[i] >= sem_factor * sems[i]):
-            break
-        used.append(i)
-    if len(used) < 2:
-        return float("nan"), float("nan"), [depths[i] for i in used], False
-    x = np.array([depths[i] for i in used], dtype=float)
-    y = np.log([means[i] for i in used])
-    res = lsq_linear(np.vstack([x, np.ones_like(x)]).T, y, bounds=([-np.inf, -np.inf], [0, 0]))
-    log_p, log_a = res.x
-    return (float(_infidelity(np.exp(log_p), n)), float(np.exp(log_a)),
-            [depths[i] for i in used], len(used) >= min_resolved_depths)
-
-
-def _means_sems(values_per_depth):
-    means = np.array([np.mean(v) for v in values_per_depth])
-    sems = np.array([np.std(v, ddof=1) / np.sqrt(len(v)) for v in values_per_depth])
-    return means, sems
-
-
 def compatibility(runs):
     """Chi2 of the batch means around their weighted mean, depth by depth."""
     per_depth = []
@@ -228,75 +194,8 @@ def compatibility(runs):
             "p_value": float(chi2_distribution.sf(total, dof))}
 
 
-def bootstrap(runs, n, resamples=4000, seed=5):
-    """Official rule on resamples of the circuits within each batch and depth."""
-    rng = np.random.default_rng(seed)
-    depths = runs[0]["depths"]
-    arrays = [[np.asarray(r["values"][d]) for r in runs] for d in range(len(depths))]
-    rs = []
-    for _ in range(resamples):
-        sample = [np.concatenate([a[rng.integers(0, len(a), len(a))] for a in per_run])
-                  for per_run in arrays]
-        means, sems = _means_sems(sample)
-        rs.append(rule_fit(means, sems, depths, n)[0])
-    rs = np.array(rs)
-    valid = rs[~np.isnan(rs)]
-    out = {"resamples": resamples, "seed": seed, "resampling": "circuits within each batch and depth",
-           "valid_fraction": float(len(valid) / len(rs))}
-    if len(valid):
-        p16, p84, p2, p97 = np.percentile(valid, [16, 84, 2.5, 97.5])
-        out.update({"sd": float(valid.std()), "interval_68": [float(p16), float(p84)],
-                    "interval_95": [float(p2), float(p97)],
-                    f"P(r<={R_THRESHOLD})": float(np.mean(valid <= R_THRESHOLD)),
-                    f"P({R_THRESHOLD - R_WINDOW:g}<=r<={R_THRESHOLD})":
-                        float(np.mean((valid >= R_THRESHOLD - R_WINDOW) & (valid <= R_THRESHOLD)))})
-    return out
-
-
-def nonlinear_fits(runs, values_per_depth, n):
-    """Weighted A*p^d over all depths; and a common p with one A per batch."""
-    depths = np.array(runs[0]["depths"], dtype=float)
-    means, sems = _means_sems(values_per_depth)
-    out = {}
-    try:
-        (a, p), cov = curve_fit(lambda d, a, p: a * p**d, depths, means, p0=[means[0], 0.9],
-                                sigma=sems, absolute_sigma=True, maxfev=10000)
-        out["combined"] = {"r": float(_infidelity(p, n)),
-                           "r_error": float((4**n - 1) / 4**n * np.sqrt(cov[1, 1])),
-                           "A": float(a)}
-    except RuntimeError as error:
-        out["combined"] = {"error": str(error)}
-
-    k, nd = len(runs), len(depths)
-    x = np.tile(depths, k)
-    batch = np.repeat(np.arange(k), nd)
-    y, s = [], []
-    for r in runs:
-        m, e = _means_sems(r["values"])
-        y.extend(m)
-        s.extend(e)
-    y, s = np.array(y), np.array(s)
-
-    def model(_, *params):
-        amplitudes, p = np.array(params[:k]), params[k]
-        return amplitudes[batch] * p**x
-
-    try:
-        params, cov = curve_fit(model, x, y, p0=[*([y[0]] * k), 0.9], sigma=s,
-                                absolute_sigma=True, maxfev=10000)
-        residuals = (y - model(x, *params)) / s
-        out["common_p_one_A_per_batch"] = {
-            "r": float(_infidelity(params[k], n)),
-            "r_error": float((4**n - 1) / 4**n * np.sqrt(cov[k, k])),
-            "A_per_batch": [float(a) for a in params[:k]],
-            "chi2_per_dof": float(np.sum(residuals**2) / (len(y) - k - 1)),
-        }
-    except RuntimeError as error:
-        out["common_p_one_A_per_batch"] = {"error": str(error)}
-    return out
-
-
-def combine(run_folders, output_folder, percent=None, resamples=4000, seed=5, plots=True):
+def combine(run_folders, output_folder, percent=None, resamples=BOOTSTRAP_RESAMPLES,
+            seed=BOOTSTRAP_SEED, plots=True):
     """
     Combine executions and write the result (and, with plots, its figures;
     see plot()) in a new folder.
@@ -304,8 +203,6 @@ def combine(run_folders, output_folder, percent=None, resamples=4000, seed=5, pl
     Returns:
         dict: the content written to results_<output folder name>.json
     """
-    from core.experiment import fitModel   # imports Qiskit; only needed here
-
     if os.path.exists(output_folder):
         raise FileExistsError(f"{output_folder} already exists: nothing written")
     runs = [load_run(folder, percent) for folder in run_folders]
@@ -314,17 +211,10 @@ def combine(run_folders, output_folder, percent=None, resamples=4000, seed=5, pl
     n = runs[0]["qubits"]
     depths = runs[0]["depths"]
     combined = [sum((r["values"][d] for r in runs), []) for d in range(len(depths))]
-    A_fit, p_fit, r_fit, _, fit_info = fitModel(combined, depths, n)
-
-    means, sems = _means_sems(combined)
-    r_check = rule_fit(means, sems, depths, n)[0]
-    if not np.isclose(r_check, r_fit, rtol=1e-9, atol=1e-12, equal_nan=True):
-        raise RuntimeError(f"rule_fit ({r_check}) differs from fitModel ({r_fit})")
-    used = [depths.index(d) for d in fit_info["depths_used"]]
-    if len(used) > 2:
-        x = np.array([depths[i] for i in used], dtype=float)
-        residuals = (np.log(means[used]) - (np.log(A_fit) + x * np.log(p_fit))) / (sems[used] / means[used])
-        fit_info["chi2_per_dof_log"] = float(np.sum(residuals**2) / (len(used) - 2))
+    batches = [[r["values"][d] for r in runs] for d in range(len(depths))]
+    # Official fit of the joined values, its goodness of fit, the bootstrap
+    # within each batch and the nonlinear fits (see core/fit.py)
+    fit_info = fit_with_uncertainty(combined, depths, n, batches, resamples, seed)
 
     name = os.path.basename(os.path.normpath(output_folder))
     result = {
@@ -343,8 +233,6 @@ def combine(run_folders, output_folder, percent=None, resamples=4000, seed=5, pl
         "circuits_per_depth": [len(v) for v in combined],
         "fit": fit_info,
         "compatibility": compatibility(runs),
-        "bootstrap": bootstrap(runs, n, resamples, seed),
-        "nonlinear_fit": nonlinear_fits(runs, combined, n),
         "results_saved": [[runs[0]["percent"], combined, depths]],
     }
     os.makedirs(output_folder)
@@ -392,7 +280,10 @@ def plot(result, folder):
     name = os.path.basename(os.path.normpath(folder))
     fig, ax = plt.subplots(figsize=(7, 4))
     x = np.array(depths, dtype=float)
-    shared = result["nonlinear_fit"].get("common_p_one_A_per_batch", {})
+    # (combined results written before core/fit.py stored the nonlinear fits
+    # at the top level)
+    nonlinear = result.get("nonlinear_fit") or fit.get("nonlinear_fit", {})
+    shared = nonlinear.get("common_p_one_A_per_batch", {})
     p_shared = 1 - shared["r"] * 4**n / (4**n - 1) if "r" in shared else None
     grid = np.linspace(x.min(), x.max(), 200)
     cmap = plt.get_cmap("tab10")
@@ -424,24 +315,18 @@ def plot(result, folder):
 
 def summary(result):
     """Short text summary of a combined result."""
-    fit, boot, comp = result["fit"], result["bootstrap"], result["compatibility"]
-    nl = result["nonlinear_fit"]
+    fit, comp = result["fit"], result["compatibility"]
     lines = [f"{len(result['combined_from'])} batches, {result['circuits_per_depth']} circuits per depth"]
     for r in result["combined_from"]:
         lines.append(f"  {r['name']}: r = {r['fit']['mean_infidelity']:.4f}, A = {r['fit']['A_fit']:.4f}")
     lines.append(f"Compatibility: chi2 = {comp['chi2']:.2f} ({comp['dof']} dof), p = {comp['p_value']:.3f}")
-    lines.append(f"Official rule: r = {fit['mean_infidelity']:.4f}, A = {fit['A_fit']:.4f}, "
-                 f"depths {fit['depths_used']}" + ("" if fit["reliable"] else " (NOT reliable)"))
-    if "sd" in boot:
-        lines.append(f"Bootstrap: sd {boot['sd']:.4f}, 68% [{boot['interval_68'][0]:.4f}, "
-                     f"{boot['interval_68'][1]:.4f}], 95% [{boot['interval_95'][0]:.4f}, "
-                     f"{boot['interval_95'][1]:.4f}]")
-        for key, value in boot.items():
-            if key.startswith("P("):
-                lines.append(f"  {key} = {value:.3f}")
-    for key, value in nl.items():
+    lines.append(f"Official rule: {summary_line(fit)}; A = {fit['A_fit']:.4f}, depths {fit['depths_used']}"
+                 + ("" if fit["reliable"] else " (NOT reliable)"))
+    for key, value in fit.get("nonlinear_fit", {}).items():
         if "r" in value:
             lines.append(f"Nonlinear ({key}): r = {value['r']:.4f} +- {value['r_error']:.4f}")
+    for w in fit["warnings"]:
+        lines.append(f"WARNING: {w}")
     return "\n".join(lines)
 
 
@@ -451,8 +336,8 @@ def main(argv=None):
     parser.add_argument("runs", nargs="*", help="execution folders")
     parser.add_argument("--output", help="new folder for the combined result")
     parser.add_argument("--percent", type=float, default=None)
-    parser.add_argument("--bootstrap", type=int, default=4000, help="resamples (default 4000)")
-    parser.add_argument("--seed", type=int, default=5)
+    parser.add_argument("--bootstrap", type=int, default=BOOTSTRAP_RESAMPLES, help=f"resamples (default {BOOTSTRAP_RESAMPLES})")
+    parser.add_argument("--seed", type=int, default=BOOTSTRAP_SEED)
     parser.add_argument("--no-plots", action="store_true", help="do not draw the figures")
     parser.add_argument("--plot", metavar="FOLDER",
                         help="only draw the figures of an existing combined result")

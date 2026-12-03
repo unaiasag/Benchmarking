@@ -10,6 +10,7 @@ GHZ-State-Generation/*/experiment_results/
 Partial-Clifford/platforms/*/results/
 Partial-Clifford/platforms/*/circuits/
 Partial-Clifford/platforms/*/figures/
+Partial-Clifford/platforms/*/analysis/
 # Default output folders of main.py when a YAML does not set them
 Partial-Clifford/experiments_results/
 Partial-Clifford/transpiled_circuits/

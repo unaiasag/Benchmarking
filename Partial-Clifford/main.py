@@ -9,6 +9,7 @@ from rich.table import Table
 from datetime import datetime
 
 from core.experiment import *
+from core.fit import summary_line
 
 # Simulation types of each platform ("real": the device; the others simulate
 # the prepared circuits)
@@ -402,10 +403,12 @@ def readAndPlotExperiment(file, datetime):
 
     # Find all the parameters for the results
     for percent_results in results_saved:
-        A_fit, p_fit, mean_infidelity, mean_per_depth, _ = fitModel(percent_results[1],
-                                                                    percent_results[2],
-                                                                    qubits,
-                                                                    show=False)
+        A_fit, p_fit, mean_infidelity, mean_per_depth, fit_info = fitModel(percent_results[1],
+                                                                           percent_results[2],
+                                                                           qubits,
+                                                                           show=False,
+                                                                           uncertainty=True)
+        print(f"percent {percent_results[0]}: {summary_line(fit_info)}")
         results_per_percent.append((
             percent_results[0],
             percent_results[1],
