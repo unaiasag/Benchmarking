@@ -22,6 +22,16 @@ Readout reference circuits
     the execution, so the readout drift is measured directly. They do not
     enter the benchmark estimate.
 
+    Drift test: for every qubit and prepared state, a chi-squared test of
+    homogeneity of the success counts of all the reference blocks (are they
+    compatible with one constant probability, given the binomial noise of
+    their shots?). A warning is given when its p-value is below
+    READOUT_DRIFT_ALPHA / (number of tests) (Bonferroni: the probability of
+    any false warning in a run is at most READOUT_DRIFT_ALPHA). The range
+    (max - min) of each probability is still reported as a description, but
+    it is no longer a criterion: with 100-300 shots the binomial noise alone
+    gives ranges above the old fixed threshold of 0.03, so it always fired.
+
 The plan is a list of entries, each one either
     ("circuit", depth_index, circuit_index) or ("reference", state)
 with state 0 or 1.
@@ -31,8 +41,9 @@ from qiskit import QuantumCircuit
 
 INTERLEAVED_ORDER = "round_robin"
 DEFAULT_REFERENCE_EVERY = 100
-# A change of the reference readout larger than this along the execution is reported
-READOUT_DRIFT_WARNING = 0.03
+# Family-wise significance of the readout drift test (Bonferroni over the
+# 2 * qubits tests of a run)
+READOUT_DRIFT_ALPHA = 0.01
 
 
 def interleaved_order(sizes):
@@ -122,6 +133,47 @@ def reference_circuits(template):
     return circuits[0], circuits[1], qubits
 
 
+def readout_successes(counts, state, num_clbits):
+    """
+    Shots that read the prepared bit on each classical bit.
+
+    Returns:
+        tuple: (list[int] successes per clbit, int total shots)
+    """
+    total = sum(counts.values())
+    good = [0] * num_clbits
+    for bitstring, n in counts.items():
+        bits = bitstring.replace(" ", "")
+        for j in range(num_clbits):
+            if bits[-1 - j] == str(state):
+                good[j] += n
+    return good, total
+
+
+def homogeneity_test(successes, shots):
+    """
+    Chi-squared test of homogeneity of binomial counts: are k_b successes
+    out of n_b shots (one per block) compatible with one probability?
+
+    chi2 = sum_b (k_b - n_b p)^2 / (n_b p (1 - p)), p = sum k / sum n,
+    with (blocks - 1) degrees of freedom.
+
+    Returns:
+        dict: chi2, dof, chi2_per_dof, p_value (None with fewer than 2
+        blocks; chi2 = 0 and p_value = 1 if p is 0 or 1 in every block)
+    """
+    from scipy.stats import chi2 as chi2_distribution
+    dof = len(successes) - 1
+    if dof < 1:
+        return {"chi2": None, "dof": max(dof, 0), "chi2_per_dof": None, "p_value": None}
+    p = sum(successes) / sum(shots)
+    if p in (0.0, 1.0):
+        return {"chi2": 0.0, "dof": dof, "chi2_per_dof": 0.0, "p_value": 1.0}
+    chi2 = sum((k - n * p) ** 2 / (n * p * (1 - p)) for k, n in zip(successes, shots))
+    return {"chi2": float(chi2), "dof": dof, "chi2_per_dof": float(chi2 / dof),
+            "p_value": float(chi2_distribution.sf(chi2, dof))}
+
+
 def readout_probabilities(counts, state, num_clbits):
     """
     Probability of reading the prepared bit on each classical bit.
@@ -146,7 +198,7 @@ def readout_probabilities(counts, state, num_clbits):
 
 def readout_summary(plan, counts, qubits, positions_done):
     """
-    Readout of the reference pairs along the execution.
+    Readout of the reference pairs along the execution, and drift test.
 
     Args:
         plan (list): Execution plan (see execution_plan)
@@ -156,12 +208,17 @@ def readout_summary(plan, counts, qubits, positions_done):
             circuits executed before it
 
     Returns:
-        dict: "qubits", "blocks" (position, benchmark circuits done,
+        dict: "qubits", "blocks" (position, benchmark circuits done, shots,
         p0_given_0 and p1_given_1 per qubit), "range" (max - min of each
-        probability per qubit along the execution) and "warnings"
+        probability per qubit along the execution, descriptive),
+        "homogeneity" (chi-squared test per qubit for each probability, see
+        homogeneity_test), "alpha" and "warnings" (tests with p-value below
+        alpha / number of tests)
     """
     n = len(qubits)
     blocks = []
+    successes = {"p0_given_0": [], "p1_given_1": []}
+    shots = {"p0_given_0": [], "p1_given_1": []}
     current = {}
     for k, (entry, c) in enumerate(zip(plan, counts)):
         if entry[0] != "reference":
@@ -169,22 +226,42 @@ def readout_summary(plan, counts, qubits, positions_done):
         current[entry[1]] = (k, c)
         if 0 in current and 1 in current:
             (k0, c0), (k1, c1) = current[0], current[1]
+            good0, n0 = readout_successes(c0, 0, n)
+            good1, n1 = readout_successes(c1, 1, n)
+            successes["p0_given_0"].append(good0)
+            successes["p1_given_1"].append(good1)
+            shots["p0_given_0"].append(n0)
+            shots["p1_given_1"].append(n1)
             blocks.append({"position": k0,
                            "circuits_done": positions_done[k0],
-                           "p0_given_0": readout_probabilities(c0, 0, n),
-                           "p1_given_1": readout_probabilities(c1, 1, n)})
+                           "shots": n0,
+                           "p0_given_0": [g / n0 for g in good0],
+                           "p1_given_1": [g / n1 for g in good1]})
             current = {}
 
-    ranges = {}
-    warnings = []
+    ranges, homogeneity = {}, {}
     for key in ("p0_given_0", "p1_given_1"):
         per_qubit = []
-        for j, q in enumerate(qubits):
+        for j in range(n):
             values = [b[key][j] for b in blocks]
-            spread = (max(values) - min(values)) if values else None
-            per_qubit.append(spread)
-            if spread is not None and spread > READOUT_DRIFT_WARNING:
-                warnings.append(f"readout {key} of qubit {q} changed by {spread:.3f} during the "
-                                f"execution (min {min(values):.3f}, max {max(values):.3f})")
+            per_qubit.append((max(values) - min(values)) if values else None)
         ranges[key] = per_qubit
-    return {"qubits": list(qubits), "blocks": blocks, "range": ranges, "warnings": warnings}
+        homogeneity[key] = [homogeneity_test([s[j] for s in successes[key]], shots[key])
+                            for j in range(n)]
+
+    tests = 2 * n
+    threshold = READOUT_DRIFT_ALPHA / tests if tests else 0.0
+    warnings = []
+    for key in ("p0_given_0", "p1_given_1"):
+        for j, q in enumerate(qubits):
+            test = homogeneity[key][j]
+            if test["p_value"] is not None and test["p_value"] < threshold:
+                values = [b[key][j] for b in blocks]
+                warnings.append(f"readout {key} of qubit {q} drifted during the execution: "
+                                f"chi2/dof = {test['chi2_per_dof']:.2f} ({test['dof']} dof), "
+                                f"p = {test['p_value']:.1e} (min {min(values):.3f}, "
+                                f"max {max(values):.3f})")
+    return {"qubits": list(qubits), "blocks": blocks, "range": ranges,
+            "homogeneity": homogeneity,
+            "alpha": {"family": READOUT_DRIFT_ALPHA, "per_test": threshold, "tests": tests},
+            "warnings": warnings}

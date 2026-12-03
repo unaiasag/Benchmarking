@@ -123,7 +123,70 @@ class TestPlanUnits(unittest.TestCase):
         self.assertAlmostEqual(summary["range"]["p1_given_1"][0], 0.01)
         self.assertEqual(len(summary["warnings"]), 1)
         self.assertIn("p0_given_0 of qubit 7", summary["warnings"][0])
+        self.assertEqual([b["shots"] for b in summary["blocks"]], [100, 100, 100])
+        h = summary["homogeneity"]
+        self.assertEqual(h["p0_given_0"][0]["dof"], 2)
+        self.assertLess(h["p0_given_0"][0]["p_value"], 1e-6)
+        self.assertGreater(h["p1_given_1"][0]["p_value"], 0.5)
+        self.assertEqual(summary["alpha"]["tests"], 2)
         json.dumps(summary)
+
+    def test_homogeneity_test(self):
+        from core.execution_plan import homogeneity_test
+        # 80/100 and 100/100: p = 0.9, chi2 = (10^2 + 10^2) / 9 = 22.2, 1 dof
+        t = homogeneity_test([80, 100], [100, 100])
+        self.assertAlmostEqual(t["chi2"], 200 / 9)
+        self.assertEqual(t["dof"], 1)
+        self.assertLess(t["p_value"], 1e-5)
+        # identical blocks: chi2 = 0; a single block: no test
+        self.assertEqual(homogeneity_test([90, 90, 90], [100, 100, 100])["chi2"], 0.0)
+        self.assertIsNone(homogeneity_test([90], [100])["p_value"])
+        # every shot correct: p = 1, no variance, compatible
+        self.assertEqual(homogeneity_test([100, 100], [100, 100])["p_value"], 1.0)
+
+    def summary_of(self, p0_per_block, p1=0.93, shots=100, qubits=3, rng=None):
+        """Summary of reference blocks with the given P(0|0) per block (binomial noise)."""
+        import numpy as np
+        from core.execution_plan import execution_plan, readout_summary
+        rng = rng or np.random.default_rng(0)
+        blocks = len(p0_per_block)
+        plan = execution_plan([blocks - 1], reference_every=1)
+        counts, done, n, b = [], [], 0, 0
+        for e in plan:
+            done.append(n)
+            if e[0] == "reference":
+                p = p0_per_block[b] if e[1] == 0 else p1
+                good = [int(rng.binomial(shots, p)) for _ in range(qubits)]
+                # one bitstring per shot: bit j is correct for the first good[j] shots
+                c = {}
+                for s in range(shots):
+                    bits = "".join(str(e[1]) if s < good[j] else str(1 - e[1])
+                                   for j in reversed(range(qubits)))
+                    c[bits] = c.get(bits, 0) + 1
+                counts.append(c)
+                if e[1] == 1:
+                    b += 1
+            else:
+                counts.append({"0" * qubits: shots})
+                n += 1
+        return readout_summary(plan, counts, list(range(qubits)), done)
+
+    def test_binomial_noise_alone_does_not_warn(self):
+        """The old fixed range of 0.03 fired on pure binomial noise; the test does not."""
+        import numpy as np
+        false_warnings, old_rule = 0, 0
+        for seed in range(50):
+            summary = self.summary_of([0.9] * 30, rng=np.random.default_rng(seed))
+            false_warnings += bool(summary["warnings"])
+            old_rule += any(r > 0.03 for key in summary["range"] for r in summary["range"][key])
+        self.assertEqual(old_rule, 50)          # the old threshold always fired
+        self.assertLessEqual(false_warnings, 3)  # family-wise alpha 0.01 (Bonferroni)
+
+    def test_real_drift_warns(self):
+        # P(0|0) goes from 0.93 to 0.80 along the run (as qmio_1q on 26-11)
+        summary = self.summary_of([0.93 - 0.13 * i / 29 for i in range(30)])
+        self.assertTrue(summary["warnings"])
+        self.assertTrue(all("p0_given_0" in w for w in summary["warnings"]))
 
 
 class TestInterleavedRun(ExecutionCase):

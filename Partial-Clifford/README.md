@@ -84,7 +84,13 @@ after the execution, and the plots. Every JSON file has a `format_version`. The
 The circuits of all depths are executed interleaved (round-robin), with a pair
 of readout reference circuits (|0...0⟩ and |1...1⟩) every `reference_every`
 circuits (see `core/execution_plan.py`), so a slow drift of the readout during
-the execution affects every depth equally.
+the execution affects every depth equally. The references also measure that drift:
+`readout_references` in the results stores P(0|0) and P(1|1) of every qubit
+for each block, and a χ² test of homogeneity per qubit and state (are the
+blocks compatible with one probability, given the binomial noise of their
+shots?). A warning is printed when its p-value is below 0.01 divided by the
+number of tests (Bonferroni), and the warning gives χ²/dof as the size of the
+drift.
 
 The executed circuits are kept for reporting and are never overwritten. On a
 real execution, `run` writes `circuits_manifest.json` in the execution folder
