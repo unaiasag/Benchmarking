@@ -1,7 +1,7 @@
 """
 IBM Quantum platform (qiskit-ibm-runtime): real devices through SamplerV2 in
-job or session mode, and the fake, noiseless and Aer simulators. See
-core/platform.py for the interface.
+job or session mode, and their simulation with qiskit-aer ("fake" with the
+noise of a fake backend, "noiseless"). See core/platform.py for the interface.
 """
 
 import copy
@@ -37,86 +37,66 @@ def counts_from_pub_result(pub_result):
 
 class IBMPlatform(Platform):
     """
-    IBM Quantum processors (real, fake or simulated), through
-    qiskit-ibm-runtime and qiskit-aer.
+    IBM Quantum processors, through qiskit-ibm-runtime, and their simulation
+    with qiskit-aer. Every mode executes the prepared circuits (transpiled on
+    the fixed layout and stored by 'transpile'), so a simulation runs exactly
+    the circuits that would run on the device.
 
     sim_type:
-        - "real": IBM device; circuits run with SamplerV2 (job or session mode)
-        - "fake": fake backend with the calibration of the device
-        - "noiseless": ideal simulation with the connectivity of the device
-        - "aer": AerSimulator with the noise model of the device
+        - "real": IBM device; circuits run with SamplerV2 (job or session
+          mode). Needs the IBM account.
+        - "fake": AerSimulator with the noise model of the fake backend
+          (qiskit-ibm-runtime fake provider), built from the calibration
+          stored in the fake backend, so the simulation is reproducible and
+          needs no IBM account.
+        - "noiseless": ideal AerSimulator (no noise); the expected value of
+          every circuit is 1, so it checks the circuits.
     """
 
     name = "ibm"
+    SIM_TYPES = ("real", "fake", "noiseless")
 
     def __init__(self, backend_name, sim_type, execution_mode, account_name):
-        from qiskit.transpiler.preset_passmanagers import generate_preset_pass_manager
-        from qiskit.transpiler import PassManager
-        from qiskit.transpiler.passes import (OptimizeSwapBeforeMeasure, RemoveBarriers,
-                                              BarrierBeforeFinalMeasurements)
-        from qiskit_ibm_runtime import QiskitRuntimeService, SamplerV2
-        from qiskit_ibm_runtime.fake_provider import FakeProviderForBackendV2
-
+        if sim_type not in self.SIM_TYPES:
+            raise ValueError(f"simulation_type {sim_type!r} is not valid for IBM: "
+                             f"use one of {', '.join(self.SIM_TYPES)}")
         self.sim_type = sim_type
         self.execution_mode = execution_mode
-        self.runs_prepared_circuits = (sim_type == "real")
         self.backend = None
         self.sampler = None
-        self.sim_noise = None
-        self.passmanager = None
+        self.simulator = None
         self._session = None
 
-        def post_optimization():
-            return PassManager([OptimizeSwapBeforeMeasure(),
-                                RemoveBarriers(),                 # harmless clean-up
-                                BarrierBeforeFinalMeasurements(), # preserves measurement structure
-                                ])
-
-        service = QiskitRuntimeService(name=account_name)
-
-        if sim_type == "aer":
-            from qiskit_aer import AerSimulator
-            from qiskit_aer.noise import NoiseModel
-            try:
-                backend = service.backend(backend_name)
-            except Exception:
-                print("Error: Backend " + backend_name + " not found.")
-                sys.exit(1)
-
-            noise_real_model = NoiseModel.from_backend(backend)
-            self.sim_noise = AerSimulator(noise_model=noise_real_model,
-                                          basis_gates=backend.configuration().basis_gates,
-                                          coupling_map=backend.configuration().coupling_map)
-            self.passmanager = generate_preset_pass_manager(optimization_level=3,
-                                                            backend=self.sim_noise)
-            self.passmanager.post_optimization = post_optimization()
-
-        elif sim_type in ("fake", "noiseless"):
-            try:
-                self.backend = FakeProviderForBackendV2().backend(backend_name)
-            except Exception:
-                print("Error: Backend " + backend_name + " not found.")
-                sys.exit(1)
-
-            self.backend.refresh(service)
-            self.sampler = SamplerV2(self.backend)
-            self.passmanager = generate_preset_pass_manager(optimization_level=3,
-                                                            backend=self.backend)
-            self.passmanager.post_optimization = post_optimization()
-
-        elif sim_type == "real":
+        if sim_type == "real":
+            from qiskit_ibm_runtime import QiskitRuntimeService, SamplerV2
+            service = QiskitRuntimeService(name=account_name)
             try:
                 self.backend = service.backend(backend_name)
                 self.sampler = SamplerV2(self.backend)
             except Exception:
                 print("Error: Backend " + backend_name + " not found.")
                 sys.exit(1)
-
         else:
-            print("Select a valid simulator: 'fake', 'noiseless', 'aer' or 'real'")
-            sys.exit(1)
+            from qiskit_ibm_runtime.fake_provider import FakeProviderForBackendV2
+            from qiskit_aer import AerSimulator
+            try:
+                self.backend = FakeProviderForBackendV2().backend(backend_name)
+            except Exception:
+                print("Error: Backend " + backend_name + " not found.")
+                sys.exit(1)
+            self.simulator = (AerSimulator.from_backend(self.backend) if sim_type == "fake"
+                              else AerSimulator())
 
     def run(self, circuits, shots):
+        if self.simulator is not None:
+            submitted = _now()
+            result = self.simulator.run(circuits, shots=shots).result()
+            counts = [result.get_counts(i) for i in range(len(circuits))]
+            return counts, {"job_id": None,
+                            "simulator": f"aer ({self.sim_type})",
+                            "submitted_utc": submitted,
+                            "finished_utc": _now()}
+
         from qiskit_ibm_runtime import SamplerV2, Session
 
         sampler = self.sampler

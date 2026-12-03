@@ -10,6 +10,54 @@ from datetime import datetime
 
 from core.experiment import *
 
+# Simulation types of each platform ("real": the device; the others simulate
+# the prepared circuits)
+SIM_TYPES = {"ibm": ("real", "fake", "noiseless"), "qmio": ("real", "fake")}
+
+
+def readDefinition(file):
+    """
+    Read an experiment definition (YAML) and stop with a clear message if it
+    cannot be read or lacks the 'config' or 'experiments' sections.
+    """
+    try:
+        with open(file, "r") as f:
+            data = yaml.safe_load(f)
+    except (OSError, yaml.YAMLError) as error:
+        raise ValueError(f"Could not read the experiment definition {file}: {error}") from None
+    if not isinstance(data, dict) or not isinstance(data.get("config"), dict) \
+            or "experiments" not in data:
+        raise ValueError(f"{file}: the experiment definition needs a 'config' section and an "
+                         f"'experiments' list")
+    return data
+
+
+def existingFolder(config, key):
+    """Folder of config[key]; error naming the key if it is missing or not a folder."""
+    folder = config.get(key)
+    if folder is None:
+        raise ValueError(f"'config.{key}' is required")
+    if not Path(folder).is_dir():
+        raise ValueError(f"'config.{key}' = {folder!r} is not an existing folder "
+                         f"(create it first)")
+    return folder
+
+
+def readUserAndSimulation(config, platform):
+    """
+    'config.simulation_type' (checked for the platform) and 'config.user'
+    (IBM account name; required only to run on an IBM device).
+    """
+    simulation_type = config.get("simulation_type")
+    if simulation_type not in SIM_TYPES[platform]:
+        raise ValueError(f"'config.simulation_type' must be one of {list(SIM_TYPES[platform])} "
+                         f"for platform {platform!r}, got {simulation_type!r}")
+    user = config.get("user")
+    if platform == "ibm" and simulation_type == "real" and user is None:
+        raise ValueError("'config.user' (IBM account name) is required to run on an IBM device")
+    return user, simulation_type
+
+
 def readPlatformConfig(config):
     """
     Platform settings of the 'config' section of an experiment definition.
@@ -61,12 +109,7 @@ def loadAndRunExperiments(file):
                                for 'real' execution
     """
 
-    try:
-        with open(file, "r") as f:
-            data = yaml.safe_load(f)
-
-    except Exception:
-        print(f"[ERROR] Could not read the file :{file}")
+    data = readDefinition(file)
 
 
     # Validate all the parameters of one experiment
@@ -109,16 +152,18 @@ def loadAndRunExperiments(file):
         if not isinstance(params.get("same_layout_for_all_percents", True), bool):
             raise ValueError(f"[{name}] 'same_layout_for_all_percents' must be true or false")
 
+        seed = params.get("seed")
+        if seed is not None and not (isinstance(seed, int) and not isinstance(seed, bool)
+                                     and seed >= 0):
+            raise ValueError(f"[{name}] 'seed' must be a non-negative integer")
+
 
     # General config 
     config = data["config"]
     platform, platform_options, chunk_size = readPlatformConfig(config)
     reference_every = readReferenceEvery(config)
     # IBM account name (not used on QMIO)
-    user = config.get("user")
-    if platform == "ibm" and user is None:
-        raise ValueError("'config.user' (IBM account name) is required for platform 'ibm'")
-    simulation_type = config["simulation_type"]
+    user, simulation_type = readUserAndSimulation(config, platform)
 
     #if simulation_type == "real":
     #    if not circuits_folder:
@@ -135,17 +180,8 @@ def loadAndRunExperiments(file):
         execution_mode = "job"
         print(f"Default execution mode: 'job'")
 
-    output_folder = config["output_path"]
-    output_path = Path(output_folder)
-
-    if not output_path.exists() or not output_path.is_dir():
-        raise ValueError(f"{output_path} must be a valid folder path.")
-
-    circuits_folder = config["circuits_path"]
-    circuits_path = Path(circuits_folder)
-
-    if not circuits_path.exists() or not circuits_path.is_dir():
-        raise ValueError(f"{output_path} must be a valid folder path.")
+    output_folder = existingFolder(config, "output_path")
+    circuits_folder = existingFolder(config, "circuits_path")
 
     # All the experiments
     experiments = data["experiments"]
@@ -181,7 +217,7 @@ def loadAndRunExperiments(file):
 
         console.print(table)
 
-        experiment_path = os.path.join(circuits_path, name)
+        experiment_path = os.path.join(circuits_folder, name)
 
 
         runExperiment(user=user,
@@ -209,12 +245,7 @@ def loadAndPrepareExperiments(file):
         file_name (str): Name of the file where the experiments definitions are
     """
 
-    try:
-        with open(file, "r") as f:
-            data = yaml.safe_load(f)
-
-    except Exception:
-        print(f"[ERROR] Could not read the file :{file}")
+    data = readDefinition(file)
 
 
     # Validate all the parameters of one experiment
@@ -257,32 +288,25 @@ def loadAndPrepareExperiments(file):
         if not isinstance(params.get("same_layout_for_all_percents", True), bool):
             raise ValueError(f"[{name}] 'same_layout_for_all_percents' must be true or false")
 
+        seed = params.get("seed")
+        if seed is not None and not (isinstance(seed, int) and not isinstance(seed, bool)
+                                     and seed >= 0):
+            raise ValueError(f"[{name}] 'seed' must be a non-negative integer")
+
 
     # General config 
     config = data["config"]
     platform, platform_options, chunk_size = readPlatformConfig(config)
     # IBM account name (not used on QMIO)
-    user = config.get("user")
-    if platform == "ibm" and user is None:
-        raise ValueError("'config.user' (IBM account name) is required for platform 'ibm'")
-    simulation_type = config["simulation_type"]
+    user, simulation_type = readUserAndSimulation(config, platform)
 
     execution_mode = config.get("execution_mode")
     if execution_mode == None:
         execution_mode = "job"
         print(f"Default execution mode: 'job'")
 
-    output_folder = config["output_path"]
-    output_path = Path(output_folder)
-
-    if not output_path.exists() or not output_path.is_dir():
-        raise ValueError(f"{output_path} must be a valid folder path.")
-
-    circuits_folder = config["circuits_path"]
-    circuits_path = Path(circuits_folder)
-
-    if not circuits_path.exists() or not circuits_path.is_dir():
-        raise ValueError(f"{output_path} must be a valid folder path.")
+    output_folder = existingFolder(config, "output_path")
+    circuits_folder = existingFolder(config, "circuits_path")
 
     # All the experiments
     experiments = data["experiments"]
@@ -341,7 +365,8 @@ def loadAndPrepareExperiments(file):
                           layout=params.get('layout'),
                           same_layout_for_all_percents=params.get('same_layout_for_all_percents', True),
                           platform=platform,
-                          platform_options=platform_options)
+                          platform_options=platform_options,
+                          seed=params.get('seed'))
 
 def readAndPlotExperiment(file, datetime):
     """
@@ -356,11 +381,7 @@ def readAndPlotExperiment(file, datetime):
     #except Exception:
     #    print(f"[ERROR] Could not read the file: {file_name}")
 
-    try:
-        with open(file, "r") as f:
-            data = yaml.safe_load(f)
-    except Exception:
-        print(f"[ERROR] Could not read the file :{file}")
+    data = readDefinition(file)
 
     backend = data['experiments'][0]['params']['backend']#['backend_name']
     qubits = data['experiments'][0]['params']['qubits']#data['qubits']
@@ -373,8 +394,8 @@ def readAndPlotExperiment(file, datetime):
     try:
         with open(results_file_name, "r") as f:
             results_object = json.load(f)
-    except Exception:
-        print(f"[ERROR] Could not read the file :{results_file_name}")
+    except (OSError, json.JSONDecodeError) as error:
+        raise ValueError(f"Could not read the results file {results_file_name}: {error}") from None
 
     results_per_percent = []
     results_saved = results_object['results_saved']
@@ -394,12 +415,6 @@ def readAndPlotExperiment(file, datetime):
             mean_infidelity,
             mean_per_depth
         ))
-
-    plotCliffordVolume(results_per_percent,
-                       backend,
-                       qubits,
-                       file,
-                       show=True)
 
     plotMultipleBiRBTests(results_per_percent,
                           backend,

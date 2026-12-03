@@ -362,10 +362,9 @@ def runExperiment(user, sim_type, execution_mode, circuits_folder, output_folder
         Args:
             user (string): IBM user
 
-            sim_type (string): Simulation type. Accepted values are:
-                - "fake": fake backends
-                - "aer": Aer simulations
-                - "real" Real device
+            sim_type (string): "real" (the device) or a simulation of the
+                prepared circuits: "fake" (IBM fake backend noise, or
+                FakeQmio) or "noiseless" (IBM, ideal)
 
             execution_mode (string): Execution mode for the sampler. Accepted values
                 - "job": One job per depth
@@ -645,21 +644,18 @@ def runExperiment(user, sim_type, execution_mode, circuits_folder, output_folder
                          show,
                          folder=output_folder)
 
-    plotCliffordVolume(results_per_percent, 
-                       backend,
-                       qubits,
-                       file_name_results,
-                       show,
-                       folder=output_folder)
     
-def preparedPercent(folder, percent, qubits, depths, circuits_per_depth):
+def preparedPercent(folder, percent, qubits, depths, circuits_per_depth, seed=None):
     """
         config.json of a percent whose circuits are already prepared with the
         same settings, or None.
 
         The folder counts as prepared if its config.json was written by this
         version of the code for the same percent and number of qubits, and
-        every depth file exists with circuits_per_depth circuits.
+        every depth file exists with circuits_per_depth circuits. If a seed is
+        given, the stored circuits must have been prepared with it: otherwise
+        an error is raised (they are not the circuits of that seed, and they
+        are never overwritten).
     """
     config_path = os.path.join(folder, "config.json")
     if not os.path.isfile(config_path):
@@ -677,22 +673,26 @@ def preparedPercent(folder, percent, qubits, depths, circuits_per_depth):
             data = pickle.load(f)
         if len(data[3]) != circuits_per_depth:
             return None
+    if seed is not None and config.get("seed") != seed:
+        raise ValueError(f"{folder} holds circuits prepared with seed {config.get('seed')}, "
+                         f"not with seed {seed}: use another experiment name (prepared "
+                         f"circuits are never overwritten)")
     return config
 
 def prepareExperiment(user, sim_type, execution_mode, output_folder, backend, qubits, depths,
                       circuits_per_depth, shots_per_circuit, percents, layer_rounding="floor",
                       reference_tries=5000, calibration_layers=5000, layout=None,
-                      same_layout_for_all_percents=True, platform="ibm", platform_options=None):
+                      same_layout_for_all_percents=True, platform="ibm", platform_options=None,
+                      seed=None):
     """
         Prepare an experiment and save the circuits in a file 
 
         Args:
             user (string): IBM user
 
-            sim_type (string): Simulation type. Accepted values are:
-                - "fake": fake backends
-                - "aer": Aer simulations
-                - "real" Real device
+            sim_type (string): "real" (the device) or a simulation of the
+                prepared circuits: "fake" (IBM fake backend noise, or
+                FakeQmio) or "noiseless" (IBM, ideal)
             
             execution_mode (string): Execution mode for the sampler. Accepted values
                 - "job": One job per depth
@@ -735,7 +735,9 @@ def prepareExperiment(user, sim_type, execution_mode, output_folder, backend, qu
 
             platform_options (dict | None): Platform-specific options
 
-            name (string): Name of the experiment
+            seed (int | None): Seed of the experiment (each percent derives
+                its own random streams from it); None: a random seed per
+                percent. It is stored in config.json
 
     """
     
@@ -751,7 +753,7 @@ def prepareExperiment(user, sim_type, execution_mode, output_folder, backend, qu
 
         # Percents already prepared (e.g. by a job that reached its time
         # limit) are not prepared again; their qubits are reused
-        existing = preparedPercent(file_prefix, percent, qubits, depths, circuits_per_depth)
+        existing = preparedPercent(file_prefix, percent, qubits, depths, circuits_per_depth, seed)
         if existing is not None:
             print(f"[yellow]percent={percent!r} is already prepared in {file_prefix}; "
                   f"skipping it (delete the folder to prepare it again)[/yellow]")
@@ -784,131 +786,16 @@ def prepareExperiment(user, sim_type, execution_mode, output_folder, backend, qu
                        fixed_layout=fixed_layout,
                        fixed_layout_source=fixed_layout_source,
                        platform=platform,
-                       platform_options=platform_options)
-        
+                       platform_options=platform_options,
+                       seed=seed)
+
         t.prepareCircuits(file_prefix=file_prefix)
 
         if same_layout_for_all_percents and fixed_layout is None:
             fixed_layout = list(t.subset)
             fixed_layout_source = f"selected for percent={percent!r} of the same experiment"
-        #t.prepareCircuits_depths_paralellized(file_prefix=file_prefix)
-        #t.prepareCircuits_circuits_paralellized(file_prefix=file_prefix)
-        #t.benchmark_generateCircuit(depth=5, n=20, max_workers=8)
 
         print()
-
-def plotCliffordVolume(results_per_percent, backend_name, qubits, file_name,
-                       show=False, folder="images_results"):
-
-    """
-    Plot the mean infidelities of a Clifford, counting the measurement effect,
-    per percent
-
-    Args:
-        results_per_percent (list[tuple]): List that contains tuples of the form
-                                           (percent, results, valid_depths, A_fit,
-                                           p_fit, mean_infidelity, mean_per_depth))
-
-        backend_name (string): For title
-
-        qubits (int): Number of qubits 
-
-        file_name (string): Name of the file for saving figure
-
-        show (bool): If true show the plots
-    """
-
-    clifford_volume_per_percent_results = []
-    mean_clifford_volume_per_percent = []
-    percents = []
-
-    for data in results_per_percent: 
-
-        # Extract all the data
-        (
-            percent,
-            results_per_depth,
-            valid_depths,
-            _,
-            _,
-            _,
-            mean_per_depth
-        ) = data
-
-
-        if(valid_depths[0] != 1):
-            print("Could not calculate Clifford Volume because the test does "
-                "not include just 1 Clifford depth")
-            return
-        else:
-
-            percents.append(percent) 
-            
-            # Translate all the results to infidelities
-            clifford_volume_per_percent_results.append(
-                [((4**qubits - 1) / 4**qubits) * (1 - q)  for q in results_per_depth[0]]
-            ) 
-
-            # Translate the mean to infidelity
-            mean_clifford_volume_per_percent.append(
-                ((4**qubits - 1) / 4**qubits) * (1 - mean_per_depth[0])
-            )
-
-
-    violin_widht = 0.1
-    if(len(percents) > 1):
-        violin_widht = (percents[1] - percents[0])/4
-
-    # Plot the exact points and scatter 
-    parts = plt.violinplot(clifford_volume_per_percent_results,
-                           positions=percents,
-                           widths=violin_widht,
-                           showmeans=True,
-                           showextrema=False,
-                           showmedians=False)
-
-
-    color = _palette(1)[0]
-
-    for pc in parts['bodies']:
-        pc.set_facecolor(color)
-        pc.set_alpha(0.3)
-        pc.set_edgecolor("none")
-
-    plt.scatter(percents,
-                mean_clifford_volume_per_percent,
-                color=color,
-                s=40,
-                zorder=4)
-
-    # Draw a line between the points
-    plt.plot(percents,
-             mean_clifford_volume_per_percent,
-             label='Clifford volume',
-             color=color)
-
-    plt.xlabel("Percents")
-    plt.ylabel("Entanglement infidelity")
-
-    ax = plt.gca()
-
-    # Background
-    ax.set_facecolor((0.95, 0.95, 1, 0.2)) 
-    ax.set_title("Entanglement infidelity of a clifford in " + backend_name + " with " 
-                 + str(qubits) + " qubits")
-
-    plt.legend(loc="upper right") 
-    plt.tight_layout()
-
-    # Save figure
-    filename = f"Clifford_volume_{backend_name}_with_{qubits}_qubits.png"
-    os.makedirs(folder, exist_ok=True)
-    filepath = os.path.join(folder, filename)
-
-    plt.savefig(filepath)
-
-    if(show):
-        plt.show()
 
 def saveData(results_per_percent, 
              backend_name, 

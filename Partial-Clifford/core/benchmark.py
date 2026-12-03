@@ -2,32 +2,26 @@ import copy
 import math
 import os
 import pickle
+import secrets
 from collections import Counter, deque
-import random
+from contextlib import contextmanager
 import sys
 import statistics
-import time
 from datetime import datetime, timezone
 from abc import ABC, abstractmethod
 
-from qiskit import QuantumCircuit, transpile
-from qiskit.quantum_info import random_pauli, Statevector
+import numpy as np
+from qiskit import QuantumCircuit
+from qiskit.quantum_info import random_pauli
 from qiskit.transpiler.preset_passmanagers import generate_preset_pass_manager
 from qiskit.transpiler import PassManager, CouplingMap, Layout, StagedPassManager, Target
-from qiskit.transpiler.passes import (
-    #Optimize1qGatesDecomposition,
-    Optimize1qGates,
-    #CXCancellation,
-    CommutativeCancellation,
-    RemoveResetInZeroState,
-    RemoveFinalReset,
-    RemoveIdentityEquivalent,
-    OptimizeSwapBeforeMeasure,
-    RemoveFinalMeasurements,
-    BarrierBeforeFinalMeasurements,
-    RemoveBarriers,
-    # NOTE: we intentionally *do not* import RemoveDiagonalGatesBeforeMeasure
-)
+from qiskit.transpiler.passes import RemoveBarriers, BarrierBeforeFinalMeasurements
+# Gates that do not change the measured probabilities must not be removed:
+# the benchmark measures the error of every gate of the layers. Optimization
+# level 3 runs RemoveDiagonalGatesBeforeMeasure (and the code used to run
+# OptimizeSwapBeforeMeasure), but the barrier that measure_all() puts before
+# the measurements blocks both, so nothing is removed (checked on the
+# circuits of the benchmark; see tests/test_circuits.py).
 from qiskit.transpiler.passes import ApplyLayout, VF2Layout
 from qiskit.transpiler.passes.layout.vf2_layout import VF2LayoutStopReason
 
@@ -42,12 +36,12 @@ from core.execution_checkpoint import ExecutionCheckpoint, files_fingerprint
 from core.execution_plan import (INTERLEAVED_ORDER, DEFAULT_REFERENCE_EVERY, execution_plan,
                                       reference_circuits, readout_summary)
 
-from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor, as_completed
 
-def _worker_generate(args):
+# Independent random streams derived from the seed of an experiment, so that,
+# for example, fixing the layout by hand (no layout selection) does not change
+# the benchmark circuits.
+SEED_STREAMS = {"circuits": 0, "layout": 1, "search": 2, "transpiler": 3}
 
-        obj, depth = args
-        return obj._generateCircuit(depth)
 
 def couplingmap_to_nx_graph(cm, nodes=None, undirected=True):
     # Materialize edges into a plain list of (int, int)
@@ -147,11 +141,6 @@ def log_success_probability(circuit, target):
         total += math.log1p(-properties.error)
     return total
 
-def initial_layout_for_subset(circuit, subset):
-    if len(circuit.qubits) != len(subset):
-        raise ValueError("Subset size must equal number of logical qubits in the circuit.")
-    return Layout({circuit.qubits[i]: subset[i] for i in range(len(subset))})
-
 def _is_2q_gate(instruction):
     """True for gates acting on two or more qubits (barriers excluded)."""
     return instruction.operation.name != "barrier" and len(instruction.qubits) >= 2
@@ -242,7 +231,7 @@ class BiRBTest(ABC):
     """
 
     def __init__(self, qubits, depths, sim_type, execution_mode, backend_name, account_name, circuits_per_depth = int(1e5), shots_per_circuit = int(1e5),
-                 platform="ibm", platform_options=None):
+                 platform="ibm", platform_options=None, seed=None):
         """
         Constructor for the benchmark test class.
 
@@ -251,10 +240,9 @@ class BiRBTest(ABC):
 
             depths (list[int]): List of circuit depths to be tested.
 
-            sim_type (str): Type of simulation to use. Options include:
-                - "aer": Use Qiskit's AerSimulator with a noise model.
-                - "fake": Use Qiskit's Fake Backends to simulate a real device.
-                - "real": Use IBM's real devices.
+            sim_type (str): "real" (the device), or a simulation of the
+                prepared circuits: "fake" (noise of the fake backend) or
+                "noiseless" on IBM; "fake" (FakeQmio) on QMIO.
 
             backend_name (str): Name of the IBM quantum backend (real or simulated) to run the tests on.
 
@@ -268,6 +256,12 @@ class BiRBTest(ABC):
 
             platform_options (dict | None): Platform-specific options (QMIO:
                 calibrations_path).
+
+            seed (int | None): Seed of every random choice of the experiment
+                (layout-selection circuits, binary-search pool, Paulis,
+                stabilizer states, Cliffords, starting layers, transpiler).
+                None: a random one is generated. It is stored in config.json,
+                so the circuits can always be regenerated.
         """
 
         self.qubits = qubits
@@ -300,10 +294,7 @@ class BiRBTest(ABC):
         self.platform = make_platform(platform, backend_name, sim_type, execution_mode,
                                       account_name, **(platform_options or {}))
         self.backend = self.platform.backend
-        # Used by the IBM simulation modes (fake, noiseless, aer)
-        self.sampler = getattr(self.platform, "sampler", None)
-        self.sim_noise = getattr(self.platform, "sim_noise", None)
-        self.passmanager = getattr(self.platform, "passmanager", None)
+        self._setSeed(seed)
         # Circuits per execution call when running prepared circuits
         # (None: all the circuits of a percent at once)
         self.chunk_size = self.platform.default_chunk_size
@@ -314,6 +305,40 @@ class BiRBTest(ABC):
         # references and position of every circuit in the execution
         self.reference_counts = None
         self.execution_positions = None
+
+    def _setSeed(self, seed):
+        """Seed of the experiment (a random one if None) and its random streams."""
+        if seed is None:
+            self.seed, self.seed_source = secrets.randbits(32), "generated"
+        else:
+            if isinstance(seed, bool) or not isinstance(seed, (int, np.integer)) or seed < 0:
+                raise ValueError(f"seed must be a non-negative integer, got {seed!r}")
+            self.seed, self.seed_source = int(seed), "given"
+        self._startRandomStreams()
+
+    def _randomStream(self, name):
+        """
+        Generator of one random stream of the experiment. It depends on the
+        seed, the stream and the percent (subclasses with a percent), so the
+        percents of an experiment get independent circuits.
+        """
+        key = int(round(getattr(self, "percent", 1.0) * 10**9))
+        return np.random.default_rng([self.seed, SEED_STREAMS[name], key])
+
+    def _startRandomStreams(self):
+        """Start the circuit stream (self.rng) and set the transpiler seed."""
+        self.rng = self._randomStream("circuits")
+        self.transpiler_seed = int(self._randomStream("transpiler").integers(2**31))
+
+    @contextmanager
+    def _usingStream(self, name):
+        """Use another random stream (e.g. "layout", "search") inside a block."""
+        previous = self.rng
+        self.rng = self._randomStream(name)
+        try:
+            yield
+        finally:
+            self.rng = previous
 
     def _getEigenVectorGates(self, gate, eigenvalue):
         """
@@ -391,7 +416,7 @@ class BiRBTest(ABC):
         non_identity = [q for q in range(qubits) if paulis_per_qubit[q] != 'I']
 
         # Eigenvalues of the non-identity qubits with sign * prod = +1
-        eigenvalues = {q: random.choice([1, -1]) for q in non_identity}
+        eigenvalues = {q: int(self.rng.choice([1, -1])) for q in non_identity}
         if sign * math.prod(eigenvalues.values()) != 1:
             eigenvalues[non_identity[-1]] *= -1
 
@@ -402,7 +427,7 @@ class BiRBTest(ABC):
                 p, eigenvalue = paulis_per_qubit[q], eigenvalues[q]
             else:
                 # Identity: any of the 6 single-qubit stabilizer states
-                p, eigenvalue = random.choice('XYZ'), random.choice([1, -1])
+                p, eigenvalue = str(self.rng.choice(list('XYZ'))), int(self.rng.choice([1, -1]))
 
             # Gates (applied left to right) preparing the eigenstate of p with
             # the selected eigenvalue from |0>.
@@ -431,11 +456,11 @@ class BiRBTest(ABC):
 
         # Generate a random Pauli operator different from the identity, with
         # either a positive or negative sign.
-        pauli = random_pauli(self.qubits)
+        pauli = random_pauli(self.qubits, seed=self.rng)
         while(str(pauli) == 'I'*self.qubits):
-            pauli = random_pauli(self.qubits)
+            pauli = random_pauli(self.qubits, seed=self.rng)
 
-        if(random.choices([0,1])[0]):
+        if self.rng.integers(2):
             pauli = -pauli
 
         # Generate the circuit to prepare the Pauli operator.
@@ -526,148 +551,6 @@ class BiRBTest(ABC):
 
         return qc
 
-    def test(self):
-        """
-            Run several tests for debugging purposes.
-        """
-
-        # 1. Verify that the circuit preparing the stabilizer actually produces
-        # a valid stabilizer state.
-        print("1. Stabilizer test:")
-        initial_pauli, estabilizer_circuit = self._prepareRandomPauli() 
-        v = Statevector(estabilizer_circuit)
-        s = v.evolve(initial_pauli)
-        print("Is stabilizer ?: ", v == s)
-
-        # 2. Verify that the Pauli matrix has been correctly evolved through the
-        # randomly generated Clifford circuit. To do this, we take U|ψ⟩ from the circuit
-        # and compute s'·U|ψ⟩, which should return the same vector since s' = U·s·U†.
-        print("\n2. Random circuit evolution:")
-        random_circuit = self._generateRandomCircuit(1)
-        final_pauli = initial_pauli.evolve(random_circuit, frame='s')
-        mid_circuit = estabilizer_circuit.compose(random_circuit)        
-        v = Statevector(mid_circuit)
-        s = v.evolve(final_pauli)
-        print("Is the state generated by the circuit an stabilizer of s'?: ",
-              v == s)
-
-        # 3. Generate the final circuit, including the basis change for measurement.
-        print("\n3. Measurement in the s' basis':")
-
-        all_right = True
-
-        # Generate the final circuit
-        final_circuit = estabilizer_circuit.compose(random_circuit)\
-                                           .compose(self._pauliMeasurementCircuit(final_pauli))
-
-        # Obtain the final state vector and the probability of each bitstring.
-        v = Statevector(final_circuit).probabilities()
-
-        # Verify that the bitstrings with probability 1 correspond to those
-        # with eigenvalue +1.
-        EPS = 1e-20
-        for i, prob in enumerate(v):
-            if(prob > EPS):
-                if(self._getEigenvalue(i, final_pauli) == -1):
-                    print("Error: Obtained -1")
-                    print("Index: ", i)
-                    print("Probability: ", prob)
-                    print(v)
-                    all_right = False
-
-        print("All right?", all_right)
-                
-    def _runCircuitSimulation(self, circuit):
-        """
-        Given a quantum circuit, transpiles and executes it on the specified backend.
-            
-        Args:
-            circuit (QuantumCircuit): circuit to transpile and execute in the backend.
-            
-        Returns:
-            count_sim (dict): A dictionary where each key is a bitstring and each value is 
-            the number of times that bitstring was observed.
-        """
-
-        target = self.backend.target
-        pm3 = generate_preset_pass_manager(optimization_level=3, backend=self.backend, target=target)
-        pm3.post_optimization = PassManager([
-                                OptimizeSwapBeforeMeasure(),
-                                RemoveBarriers(),                 # harmless clean-up
-                                BarrierBeforeFinalMeasurements(), # preserves measurement structure
-                                ])
-        transpiled_circuit = pm3.run(circuit)
-
-        if(self.sim_type == 'fake'):
-            pub_result = self.sampler.run([transpiled_circuit],
-                                          shots=self.shots_per_circuit).result()[0]
-
-            counts_sim = pub_result.data.meas.get_counts()
-
-        elif(self.sim_type == 'noiseless'):
-
-            from qiskit_aer import AerSimulator
-            simulator = AerSimulator(
-                basis_gates=self.backend.configuration().basis_gates,
-                coupling_map=self.backend.configuration().coupling_map
-            )
-
-            result = simulator.run(transpiled_circuit, 
-                                   shots=self.shots_per_circuit).result()
-            counts_sim = result.get_counts(0)
-            
-        else:
-            circuit_noise = self.passmanager.run(circuit) 
-            result_sim = self.sim_noise.run(circuit_noise,
-                                            shots=self.shots_per_circuit).result()
-            counts_sim = result_sim.get_counts(0)
-
-        return counts_sim
-
-    def _runCircuit(self, depth):
-        """
-        Creates and executes a complete quantum circuit of the specified depth,
-        performing multiple shots on it.
-
-        Args:
-            depth (int): Number of layers of the circuit.
-
-        Returns:
-            float: The average of the output eigenvalues obtained from the circuit.
-        """
-
-        # Initial Pauli and stabilizer state
-        initial_pauli, estabilizer_circuit = self._prepareRandomPauli() 
-
-        # Random circuit
-        _, random_circuit = self._generateRandomCircuit(depth)
-
-        # Pauli for measurement
-        final_pauli = initial_pauli.evolve(random_circuit, frame='s') 
-
-        # Complete circuit
-        final_circuit = (
-            estabilizer_circuit
-            .compose(random_circuit)
-            .compose(self._pauliMeasurementCircuit(final_pauli)))
-
-        final_circuit.measure_all()
- 
-        # Run the circuit 
-        counts_sim = self._runCircuitSimulation(final_circuit)
-
-        mean = 0 
-        total_num_shots = 0
-        for bitstring, count in counts_sim.items():
-            mean += self._getEigenvalue(bitstring, final_pauli) * count
-            total_num_shots += count
-
-        # Check that the computer is making the correct number of shots
-        assert self.shots_per_circuit == total_num_shots, "Number of shots less than expected"
-        mean /= self.shots_per_circuit
-
-        return mean
-
     def _generateCircuit(self, depth):
         """
         Creates a quantum circuit with the specified depth.
@@ -701,32 +584,6 @@ class BiRBTest(ABC):
 
         return initial_pauli, estabilizer_circuit, cliffords, final_circuit, final_pauli
     
-    def _selectTranspileSubset(self):
-        circuits = []
-        for depth in self.depths:
-            for _ in range(100):
-                _, _, _, circuit, _ = self._generateCircuit(depth)
-                circuits.append(circuit)
-
-        pm3 = generate_preset_pass_manager(optimization_level=3, backend=self.backend)
-        pm3.post_optimization = PassManager([
-            OptimizeSwapBeforeMeasure(),
-            RemoveBarriers(),
-            BarrierBeforeFinalMeasurements(),
-        ])
-
-        transpiled = pm3.run(circuits)
-
-        counter = Counter()
-        for tc in transpiled:
-            fl = tc.layout.final_layout  # Layout
-            phys_subset = tuple(sorted(fl.get_physical_bits().keys()))
-            if is_connected_subset(self.backend, phys_subset):
-                counter[phys_subset] += 1
-
-        most_common_subset, _ = counter.most_common(1)[0]
-        return list(most_common_subset)  # sorted physical indices
-
     def _buildPassManager(self, subset, seed_transpiler=None):
         """
         Pass manager used for every circuit of the experiment: optimization
@@ -740,8 +597,9 @@ class BiRBTest(ABC):
 
         Args:
             subset (list[int]): Physical qubits, one per virtual qubit.
-            seed_transpiler (int | None): Seed of the stochastic passes
-                (used by the binary search to get reproducible metrics).
+            seed_transpiler (int | None): Seed of the stochastic passes;
+                None: the transpiler seed of the experiment (derived from
+                its seed), so the transpilation is reproducible.
 
         Returns:
             StagedPassManager: The configured pass manager.
@@ -751,9 +609,10 @@ class BiRBTest(ABC):
         pm = generate_preset_pass_manager(optimization_level=3,
                                           target=restricted_target(self.backend.target, subset),
                                           initial_layout=list(subset),
-                                          seed_transpiler=seed_transpiler)
+                                          seed_transpiler=(self.transpiler_seed
+                                                           if seed_transpiler is None
+                                                           else seed_transpiler))
         pm.post_optimization = PassManager([
-                                OptimizeSwapBeforeMeasure(),
                                 RemoveBarriers(),                 # harmless clean-up
                                 BarrierBeforeFinalMeasurements(), # preserves measurement structure
                                 ])
@@ -801,9 +660,9 @@ class BiRBTest(ABC):
             raise ValueError("No circuits generated; cannot select a transpile layout.")
 
         # 1. Candidates from the free transpilation
-        pm3 = generate_preset_pass_manager(optimization_level=3, backend=self.backend)
+        pm3 = generate_preset_pass_manager(optimization_level=3, backend=self.backend,
+                                           seed_transpiler=self.transpiler_seed)
         pm3.post_optimization = PassManager([
-            OptimizeSwapBeforeMeasure(),
             RemoveBarriers(),
             BarrierBeforeFinalMeasurements(),
         ])
@@ -960,9 +819,12 @@ class BiRBTest(ABC):
         # Reuse the layout if it was already selected (e.g. by a subclass that
         # needs it before generating the circuits); otherwise select it now.
         if self.subset is None:
-            self.subset = self._selectTranspileLayout()
+            with self._usingStream("layout"):
+                self.subset = self._selectTranspileLayout()
         subset = self.subset
         pm3 = self._buildPassManager(subset)
+        # The benchmark circuits always come from the start of their stream
+        self.rng = self._randomStream("circuits")
 
         measured_metrics = {}
 
@@ -1021,236 +883,6 @@ class BiRBTest(ABC):
 
         return measured_metrics
 
-    def _prepare_single_depth(self, depth, file_prefix, layout):
-        """
-        Work unit for a single depth: generate circuits, transpile and save.
-        This is what we will run in parallel.
-        """
-        initial_paulis, estabilizer_circuits, cliffords_lists, circuits, final_paulis = [], [], [], [], []
-
-        # 1) Generate circuits for this depth
-        for _ in range(self.circuits_per_depth):
-            initial_pauli, estabilizer_circuit, cliffords, final_circuit, final_pauli = self._generateCircuit(depth)
-            initial_paulis.append(initial_pauli)
-            estabilizer_circuits.append(estabilizer_circuit)
-            cliffords_lists.append(cliffords)
-            circuits.append(final_circuit)
-            final_paulis.append(final_pauli)
-
-        # 2) Same pass manager as the rest of the experiment
-        pm3 = self._buildPassManager(layout)
-
-        # 3) Transpile circuits
-        transpiled_circuits = pm3.run(circuits)
-
-        # 4) Save to pickle (same format as before)
-        filename = file_prefix + f"_depth_{depth}.pk"
-        with open(filename, "wb") as f:
-            pickle.dump(
-                (initial_paulis, estabilizer_circuits, cliffords_lists, transpiled_circuits, final_paulis),
-                f,
-            )
-
-        # Optionally return something (e.g., depth or filename) for logging
-        return depth, filename
-
-    def prepareCircuits_depths_paralellized(self, file_prefix, max_workers=None):
-        """
-        Parallel version of prepareCircuits_old: one worker per depth.
-        """
-        layout = self._selectTranspileLayout()
-
-        console = Console()
-        console.print("")
-
-        panel = Panel(
-            Align.center("[bold]🚀 Preparing Clifford circuits for different depths[/bold]"),
-            title="PROCESSING",
-            border_style="green",
-        )
-        console.print(Align.center(panel))
-
-        with Progress(
-            TextColumn("[bold green]{task.fields[title]}"),
-            BarColumn(),
-            TextColumn("({task.completed}/{task.total})"),
-            TextColumn("{task.fields[result]}"),
-            TimeElapsedColumn(),
-            transient=False,
-        ) as progress:
-            overall_task = progress.add_task(
-                "",
-                total=len(self.depths),
-                title="Total depths",
-                result="",
-            )
-
-            # 1) Submit all depths to the executor
-            with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                future_to_depth = {
-                    executor.submit(self._prepare_single_depth, depth, file_prefix, layout): depth
-                    for depth in self.depths
-                }
-
-                # 2) As each depth finishes, update the progress bar
-                for future in as_completed(future_to_depth):
-                    depth = future_to_depth[future]
-                    try:
-                        finished_depth, filename = future.result()
-                        progress.update(
-                            overall_task,
-                            advance=1,
-                            result=f"Depth {finished_depth} done ({filename})",
-                        )
-                    except Exception as exc:
-                        # You can choose how to surface errors here
-                        progress.update(
-                            overall_task,
-                            advance=1,
-                            result=f"Depth {depth} failed: {exc}",
-                        )
-                        # or re-raise if you want to stop everything:
-                        # raise
-
-    def prepareCircuits_circuits_paralellized(self, file_prefix):
-
-        """
-        Creates, transpiles and saves all the circuits and paulis for all depths.
-        """
-
-        layout = self._selectTranspileLayout()
-            
-        console = Console()
-        console.print("")
-
-        panel = Panel(
-            Align.center("[bold]🚀 Preparing Clifford circuits for "
-                        "different depths[/bold]"),
-            title="PROCESSING",
-            border_style="green",
-        )
-        console.print(Align.center(panel))
-
-        with Progress(
-            TextColumn("[bold green]{task.fields[title]}"),
-            BarColumn(),
-            TextColumn("({task.completed}/{task.total})"),
-            TextColumn("{task.fields[result]}"),
-            TimeElapsedColumn(),
-            transient=False
-        ) as progress:
-            overall_task = progress.add_task("", 
-                                            total=len(self.depths),
-                                            title="Total depths", 
-                                            result="")
-            
-            target = self.backend.target
-            pm3 = generate_preset_pass_manager(
-                optimization_level=3,
-                backend=self.backend,
-                initial_layout=layout,
-                target=target
-            )
-            pm3.post_optimization = PassManager([
-                OptimizeSwapBeforeMeasure(),
-                RemoveBarriers(),
-                BarrierBeforeFinalMeasurements(),
-            ])
-
-            # Create thread pool once and reuse it for all depths
-            max_workers = getattr(self, "num_workers", None) or 8
-            with ThreadPoolExecutor(max_workers=max_workers) as executor:
-
-                for depth in self.depths:
-
-                    # ---- PARALLELIZED PART ----
-                    # Execute self._generateCircuit(depth) in parallel
-                    futures = [
-                        executor.submit(self._generateCircuit, depth)
-                        for _ in range(self.circuits_per_depth)
-                    ]
-                    results = [f.result() for f in futures]
-                    # ---------------------------
-
-                    initial_paulis         = [r[0] for r in results]
-                    estabilizer_circuits   = [r[1] for r in results]
-                    cliffords_lists        = [r[2] for r in results]
-                    circuits               = [r[3] for r in results]
-                    final_paulis           = [r[4] for r in results]
-
-                    transpiled_circuits = pm3.run(circuits)
-
-                    with open(file_prefix + f"_depth_{depth}.pk", "wb") as f:
-                        pickle.dump(
-                            (initial_paulis,
-                            estabilizer_circuits,
-                            cliffords_lists,
-                            transpiled_circuits,
-                            final_paulis),
-                            f
-                        )
-
-                    progress.update(overall_task, advance=1)
-
-    def benchmark_generateCircuit(self, depth=5, n=20, max_workers=8):
-        """
-        Benchmark serial vs threads vs processes for self._generateCircuit(depth)
-        """
-
-        print(f"\nBenchmarking _generateCircuit(depth={depth}) for n={n} circuits\n")
-
-        # -----------------------
-        # Serial
-        # -----------------------
-        t0 = time.perf_counter()
-        for _ in range(n):
-            self._generateCircuit(depth)
-        t_serial = time.perf_counter() - t0
-        print(f"Serial time:             {t_serial:8.4f} s")
-
-        # -----------------------
-        # ThreadPoolExecutor
-        # -----------------------
-        t0 = time.perf_counter()
-        with ThreadPoolExecutor(max_workers=max_workers) as ex:
-            futures = [ex.submit(self._generateCircuit, depth) for _ in range(n)]
-            for f in futures:
-                f.result()
-        t_threads = time.perf_counter() - t0
-        print(f"Threaded time:           {t_threads:8.4f} s "
-            f"(speedup ×{t_serial / t_threads:.2f})")
-
-        # -----------------------
-        # ProcessPoolExecutor
-        # -----------------------
-        t0 = time.perf_counter()
-        try:
-            with ProcessPoolExecutor(max_workers=max_workers) as ex:
-                #futures = [ex.submit(_worker_generate, (self, depth)) for _ in range(n)]
-                futures = [ex.submit(self._generateCircuit, depth) for _ in range(n)]
-                for f in futures:
-                    f.result()
-            t_process = time.perf_counter() - t0
-            print(f"Process time:            {t_process:8.4f} s "
-                f"(speedup ×{t_serial / t_process:.2f})")
-        except Exception as e:
-            print("\nProcess version FAILED due to pickling:\n", str(e))
-            t_process = None
-
-        # -----------------------
-        # Recommendation
-        # -----------------------
-        print("\nRecommendation:")
-        if t_process is None:
-            print(" • Use THREADS (processes cannot serialize Qiskit objects).")
-        else:
-            if t_threads < t_process:
-                print(" • Use THREADS (faster and avoids serialization issues).")
-            else:
-                print(" • Use PROCESSES (faster for this workload).")
-
-        print("\nDone.\n")
-
     def _calibrationSnapshot(self):
         """
         Current calibration of the processor (see Platform.calibration_snapshot).
@@ -1288,8 +920,8 @@ class BiRBTest(ABC):
         """
         Runs the test for every depth.
 
-        Prepared circuits (real devices, and every QMIO mode) are executed
-        with the depths interleaved round-robin (one circuit of each depth,
+        The prepared circuits (on every platform and simulation mode) are
+        executed with the depths interleaved round-robin (one circuit of each depth,
         then the next one of each depth...), with a pair of readout
         reference circuits (|0...0> and |1...1>) every self.reference_every
         circuits; see execution_plan.py. By default they are sent all at
@@ -1339,166 +971,124 @@ class BiRBTest(ABC):
             category=UserWarning,
         )
 
-        if self.platform.runs_prepared_circuits:
 
-            # Load every depth before sending anything
-            all_circuits = []
-            all_paulis = []
-            offsets = {}
-            depth_files = []
-            for depth in self.depths:
-                filepath = file_prefix + f"/depth_{depth}.pk"
-                try:
-                    circuits, paulis = self._loadDepthFile(filepath)
-                except Exception as e:
-                    print(f"Error loading file {filepath}: {e}")
-                    sys.exit(1)
-                if len(circuits) != len(paulis):
-                    raise ValueError(f"{filepath}: {len(circuits)} circuits but {len(paulis)} Paulis")
-                offsets[depth] = (len(all_circuits), len(all_circuits) + len(circuits))
-                all_circuits.extend(circuits)
-                all_paulis.extend(paulis)
-                depth_files.append(filepath)
-
-            # Execution order: interleaved depths plus readout references
-            sizes = [offsets[d][1] - offsets[d][0] for d in self.depths]
-            plan = execution_plan(sizes, self.reference_every)
-            reference = {}
-            if self.reference_every:
-                ref0, ref1, reference_qubits = reference_circuits(all_circuits[0])
-                reference = {0: ref0, 1: ref1}
-            sequence = []
-            positions_done = []
-            done = 0
-            for entry in plan:
-                positions_done.append(done)
-                if entry[0] == "circuit":
-                    _, d, i = entry
-                    sequence.append(all_circuits[offsets[self.depths[d]][0] + i])
-                    done += 1
-                else:
-                    sequence.append(reference[entry[1]])
-
-            total = len(sequence)
-            metadata = {
-                "circuits_fingerprint": files_fingerprint(depth_files),
-                "platform": self.platform.name,
-                "backend": self.backend_name,
-                "sim_type": self.sim_type,
-                "shots_per_circuit": self.shots_per_circuit,
-                "depths": list(self.depths),
-                "circuits_per_depth": sizes,
-                "order": INTERLEAVED_ORDER,
-                "reference_every": self.reference_every,
-                "executions": total,
-            }
-            checkpoint = ExecutionCheckpoint(file_prefix)
-            checkpoint.load_or_start(metadata)
-            self.checkpoint = checkpoint
-
-            if checkpoint.resumed:
-                print(f"Resuming the execution in {checkpoint.path}: "
-                      f"{checkpoint.done}/{total} circuits already done")
-                self.calibration_before = checkpoint.load_calibration("before")
-            else:
-                self.calibration_before = self._calibrationSnapshot()
-                checkpoint.save_calibration("before", self.calibration_before)
-
-            chunk = self.chunk_size or total
+        # Load every depth before sending anything
+        all_circuits = []
+        all_paulis = []
+        offsets = {}
+        depth_files = []
+        for depth in self.depths:
+            filepath = file_prefix + f"/depth_{depth}.pk"
             try:
-                while checkpoint.done < total:
-                    start = checkpoint.done
-                    stop = min(start + chunk, total)
-                    print(f"Sending circuits [{start}, {stop}) of {total} "
-                          f"({len(self.depths)} depths interleaved, "
-                          f"{self.shots_per_circuit} shots each)")
-                    counts, job_record = self.platform.run(sequence[start:stop],
-                                                           self.shots_per_circuit)
-                    checkpoint.add_chunk(start, stop, counts, job_record)
-            finally:
-                self.platform.close()
+                circuits, paulis = self._loadDepthFile(filepath)
+            except Exception as e:
+                print(f"Error loading file {filepath}: {e}")
+                sys.exit(1)
+            if len(circuits) != len(paulis):
+                raise ValueError(f"{filepath}: {len(circuits)} circuits but {len(paulis)} Paulis")
+            offsets[depth] = (len(all_circuits), len(all_circuits) + len(circuits))
+            all_circuits.extend(circuits)
+            all_paulis.extend(paulis)
+            depth_files.append(filepath)
 
-            if checkpoint.state["status"] != "complete":
-                self.calibration_after = self._calibrationSnapshot()
-                checkpoint.save_calibration("after", self.calibration_after)
-                checkpoint.mark_complete()
+        # Execution order: interleaved depths plus readout references
+        sizes = [offsets[d][1] - offsets[d][0] for d in self.depths]
+        plan = execution_plan(sizes, self.reference_every)
+        reference = {}
+        if self.reference_every:
+            ref0, ref1, reference_qubits = reference_circuits(all_circuits[0])
+            reference = {0: ref0, 1: ref1}
+        sequence = []
+        positions_done = []
+        done = 0
+        for entry in plan:
+            positions_done.append(done)
+            if entry[0] == "circuit":
+                _, d, i = entry
+                sequence.append(all_circuits[offsets[self.depths[d]][0] + i])
+                done += 1
             else:
-                self.calibration_after = checkpoint.load_calibration("after")
+                sequence.append(reference[entry[1]])
 
-            # Back to depth order
-            executed = checkpoint.all_counts()
-            depth_counts = {d: [None] * n for d, n in zip(self.depths, sizes)}
-            self.execution_positions = {d: [None] * n for d, n in zip(self.depths, sizes)}
-            self.reference_counts = []
-            for k, (entry, counts) in enumerate(zip(plan, executed)):
-                if entry[0] == "circuit":
-                    _, d, i = entry
-                    depth_counts[self.depths[d]][i] = counts
-                    self.execution_positions[self.depths[d]][i] = k
-                else:
-                    self.reference_counts.append({"position": k, "state": entry[1],
-                                                  "counts": counts})
+        total = len(sequence)
+        metadata = {
+            "circuits_fingerprint": files_fingerprint(depth_files),
+            "platform": self.platform.name,
+            "backend": self.backend_name,
+            "sim_type": self.sim_type,
+            "shots_per_circuit": self.shots_per_circuit,
+            "depths": list(self.depths),
+            "circuits_per_depth": sizes,
+            "order": INTERLEAVED_ORDER,
+            "reference_every": self.reference_every,
+            "executions": total,
+        }
+        checkpoint = ExecutionCheckpoint(file_prefix)
+        checkpoint.load_or_start(metadata)
+        self.checkpoint = checkpoint
 
-            self.counts_per_depth = {}
-            for depth in self.depths:
-                start, stop = offsets[depth]
-                self.counts_per_depth[depth] = depth_counts[depth]
-                depth_result = self._expectationsFromCounts(depth_counts[depth],
-                                                            all_paulis[start:stop])
-                results_per_depth.append(depth_result)
-                valid_depths.append(depth)
-                print(f"depth {depth}: mean {statistics.mean(depth_result):.4f}")
-
-            readout = None
-            if self.reference_every:
-                readout = readout_summary(plan, executed, reference_qubits, positions_done)
-                readout["every"] = self.reference_every
-                for warning in readout["warnings"]:
-                    print(f"[WARNING] {warning}")
-
-            jobs = checkpoint.job_records()
-
+        if checkpoint.resumed:
+            print(f"Resuming the execution in {checkpoint.path}: "
+                  f"{checkpoint.done}/{total} circuits already done")
+            self.calibration_before = checkpoint.load_calibration("before")
         else:
-            readout = None
             self.calibration_before = self._calibrationSnapshot()
+            checkpoint.save_calibration("before", self.calibration_before)
 
-            with Progress(
-                TextColumn("[bold green]{task.fields[title]}"),
-                BarColumn(),
-                TextColumn("({task.completed}/{task.total})"),
-                TextColumn("{task.fields[result]}"),
-                TimeElapsedColumn(),
-                transient=False
-            ) as progress:
+        chunk = self.chunk_size or total
+        try:
+            while checkpoint.done < total:
+                start = checkpoint.done
+                stop = min(start + chunk, total)
+                print(f"Sending circuits [{start}, {stop}) of {total} "
+                      f"({len(self.depths)} depths interleaved, "
+                      f"{self.shots_per_circuit} shots each)")
+                counts, job_record = self.platform.run(sequence[start:stop],
+                                                       self.shots_per_circuit)
+                checkpoint.add_chunk(start, stop, counts, job_record)
+        finally:
+            self.platform.close()
 
-                overall_task = progress.add_task("",
-                                                 total=len(self.depths),
-                                                 title="Total depths",
-                                                 result="")
-
-                for depth in self.depths:
-
-                    circuit_task = progress.add_task(f"{depth}",
-                                                    total=self.circuits_per_depth,
-                                                    title=f"Circuits of depth {depth}",
-                                                    result="")
-
-                    depth_result = []
-                    for _ in range(self.circuits_per_depth):
-                        result = self._runCircuit(depth)
-                        depth_result.append(result)
-                        progress.update(circuit_task,
-                                        advance=1,
-                                        result=f"[dim]Result:[/dim] {result:.4f}")
-
-                    results_per_depth.append(depth_result)
-                    valid_depths.append(depth)
-
-                    progress.update(overall_task, advance=1)
-                    progress.remove_task(circuit_task)
-
+        if checkpoint.state["status"] != "complete":
             self.calibration_after = self._calibrationSnapshot()
-            jobs = []
+            checkpoint.save_calibration("after", self.calibration_after)
+            checkpoint.mark_complete()
+        else:
+            self.calibration_after = checkpoint.load_calibration("after")
+
+        # Back to depth order
+        executed = checkpoint.all_counts()
+        depth_counts = {d: [None] * n for d, n in zip(self.depths, sizes)}
+        self.execution_positions = {d: [None] * n for d, n in zip(self.depths, sizes)}
+        self.reference_counts = []
+        for k, (entry, counts) in enumerate(zip(plan, executed)):
+            if entry[0] == "circuit":
+                _, d, i = entry
+                depth_counts[self.depths[d]][i] = counts
+                self.execution_positions[self.depths[d]][i] = k
+            else:
+                self.reference_counts.append({"position": k, "state": entry[1],
+                                              "counts": counts})
+
+        self.counts_per_depth = {}
+        for depth in self.depths:
+            start, stop = offsets[depth]
+            self.counts_per_depth[depth] = depth_counts[depth]
+            depth_result = self._expectationsFromCounts(depth_counts[depth],
+                                                        all_paulis[start:stop])
+            results_per_depth.append(depth_result)
+            valid_depths.append(depth)
+            print(f"depth {depth}: mean {statistics.mean(depth_result):.4f}")
+
+        readout = None
+        if self.reference_every:
+            readout = readout_summary(plan, executed, reference_qubits, positions_done)
+            readout["every"] = self.reference_every
+            for warning in readout["warnings"]:
+                print(f"[WARNING] {warning}")
+
+        jobs = checkpoint.job_records()
+
 
         before = self.calibration_before
         after = self.calibration_after
@@ -1510,11 +1100,10 @@ class BiRBTest(ABC):
 
         self.execution_info = {
             "platform": self.platform.name,
-            "mode": ("prepared_circuits_interleaved" if self.platform.runs_prepared_circuits
-                     else "simulation"),
+            "mode": "prepared_circuits_interleaved",
             "depth_order": list(self.depths),
-            "order": INTERLEAVED_ORDER if self.platform.runs_prepared_circuits else None,
-            "chunk_size": self.chunk_size if self.platform.runs_prepared_circuits else None,
+            "order": INTERLEAVED_ORDER,
+            "chunk_size": self.chunk_size,
             "readout_references": readout,
             "resumed": None if self.checkpoint is None else self.checkpoint.resumed,
             "jobs": jobs,

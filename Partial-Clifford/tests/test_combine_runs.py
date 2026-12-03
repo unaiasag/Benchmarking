@@ -151,7 +151,7 @@ class TestCombineRuns(unittest.TestCase):
                                    "--bootstrap", "50"]), 0)
         self.assertTrue(os.path.isfile(os.path.join(self.out, "results_exp_ab.json")))
         figures = sorted(f for f in os.listdir(self.out) if f.endswith(".png"))
-        self.assertEqual(len(figures), 4)
+        self.assertEqual(len(figures), 3)
         self.assertIn("Batches_exp_ab.png", figures)
         self.assertTrue(any(f.startswith("Fit_curve_") for f in figures))
         # redraw only the figures of an existing combined result

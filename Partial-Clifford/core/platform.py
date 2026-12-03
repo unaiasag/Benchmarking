@@ -69,13 +69,13 @@ class Platform(ABC):
         name (str): "ibm" or "qmio"
         backend: BackendV2 used for transpilation (its Target holds the
                  calibration: gates, connectivity and error rates)
-        runs_prepared_circuits (bool): True if run() executes the circuits
-                 prepared by 'transpile' (the pickles). False for the IBM
-                 simulation modes, which generate their circuits on the fly.
+
+    Every platform executes the circuits prepared by 'transpile' (the
+    pickles), also in simulation, so a simulation runs exactly the circuits
+    that would run on the device.
     """
 
     name = None
-    runs_prepared_circuits = True
     # Maximum number of circuits per execution call (None: all at once)
     default_chunk_size = None
 
@@ -125,7 +125,7 @@ def make_platform(platform, backend_name, sim_type, execution_mode, account_name
     Args:
         platform (str): "ibm" or "qmio"
         backend_name (str): Name of the backend (IBM device or fake backend)
-        sim_type (str): "real", "fake", "noiseless" or "aer" (IBM); "real" or
+        sim_type (str): "real", "fake" or "noiseless" (IBM); "real" or
                         "fake" (QMIO)
         execution_mode (str): "job" or "session" (IBM only)
         account_name (str): IBM account name (IBM only)

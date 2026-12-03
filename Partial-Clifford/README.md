@@ -25,7 +25,7 @@ Partial-Clifford/
 │   └── platform.py         # Platform interface and make_platform()
 ├── platforms/
 │   ├── ibm/
-│   │   ├── platform.py     # IBMPlatform (qiskit-ibm-runtime; real, fake, noiseless, aer)
+│   │   ├── platform.py     # IBMPlatform (qiskit-ibm-runtime; real, and Aer simulation: fake, noiseless)
 │   │   └── experiments/    # YAML definitions (simulation/: fake backends)
 │   └── qmio/
 │       ├── platform.py     # QmioPlatform (qmiotools; QPU and FakeQmio)
@@ -65,6 +65,10 @@ python main.py transpile platforms/<platform>/experiments/<file>.yml   # binary 
 python main.py run platforms/<platform>/experiments/<file>.yml         # execution, fit and results
 python main.py show platforms/<platform>/experiments/<file>.yml <date> # re-fit and re-plot a results file
 ```
+
+Every mode, also the simulations, executes the circuits prepared by
+`transpile`, so a simulation runs exactly the circuits that would run on the
+device.
 
 `transpile` writes, for every percent, `<circuits_path>/<name>/mu_<percent>/config.json`
 and `depth_<d>.pk`. Percents already prepared with the same settings are skipped,
@@ -116,8 +120,8 @@ a bootstrap of the official rule (resampling within each batch) and weighted
 nonlinear fits, one of them with a common p and one A per batch. It refuses to
 combine batches that are not comparable (another plateau of the binary search,
 other qubits or depths, or the same circuits twice) and never overwrites.
-It also draws the figures of an execution (fit curve, Clifford volume,
-infidelity per percent) and `Batches_<name>.png`, with the mean of every batch
+It also draws the figures of an execution (fit curve, infidelity per
+percent) and `Batches_<name>.png`, with the mean of every batch
 at every depth and the fits (`--no-plots` to skip them; `--plot <combined
 folder>` redraws them).
 
@@ -148,8 +152,8 @@ Keys of `config`:
 | Key | Meaning |
 |---|---|
 | `platform` | `ibm` (default) or `qmio` |
-| `user` | IBM account name (IBM only); its credentials must be available |
-| `simulation_type` | IBM: `real`, `fake` (noisy simulation of a device), `noiseless`, `aer`; QMIO: `real` (QPU) or `fake` (FakeQmio) |
+| `user` | IBM account name, only to run on an IBM device (`simulation_type: real`); its credentials must be available |
+| `simulation_type` | `real` (the device) or a simulation of the prepared circuits. IBM: `fake` (Aer with the noise stored in the fake backend; reproducible, no account) or `noiseless` (ideal Aer: every circuit should give 1); QMIO: `fake` (FakeQmio) |
 | `execution_mode` | IBM only: `job` or `session` |
 | `output_path`, `circuits_path` | results and prepared circuits (`platforms/<platform>/results` and `.../circuits`) |
 | `chunk_size` | circuits per execution call (default: all at once on IBM, 100 on QMIO) |
@@ -168,8 +172,17 @@ Keys of each experiment (`params`):
 - Optional: `layer_rounding` (`floor`, default, or `ceil`), `reference_tries`
   and `calibration_layers` (sizes of the binary search, 5000),
   `same_layout_for_all_percents` (default `true`: every percent of an
-  experiment runs on the qubits selected for the first one) and `layout` (list
-  of physical qubits to use instead of selecting them).
+  experiment runs on the qubits selected for the first one), `layout` (list
+  of physical qubits to use instead of selecting them) and `seed`
+  (non-negative integer).
+- **seed**: every random choice of `transpile` (layout-selection circuits,
+  binary-search pool, Paulis, stabilizer states, Cliffords, starting layers,
+  transpiler) comes from it, through independent streams per percent (so
+  fixing the layout by hand does not change the circuits). Without `seed` a
+  random one is generated. It is always stored in `config.json` (`seed`,
+  `seed_source`, `transpiler_seed`), so the circuits can be regenerated with
+  the same versions of Qiskit and numpy. A new batch of an experiment needs a
+  different seed (or none), otherwise it repeats the circuits.
 
 
 ## QMIO (CESGA)

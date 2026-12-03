@@ -111,9 +111,10 @@ class TestSearchLogic(unittest.TestCase):
 class TestSearchReal(unittest.TestCase):
     """Real transpilation on fake_jakarta, small sets."""
 
-    def make(self):
+    def make(self, seed=None):
         with OfflineIBM():
-            t = make_cp(qubits=3, percent=0.3, reference_tries=60, calibration_layers=60)
+            t = make_cp(qubits=3, percent=0.3, reference_tries=60, calibration_layers=60,
+                        seed=seed)
         t.subset = [0, 1, 2]
         return t
 
@@ -135,35 +136,19 @@ class TestSearchReal(unittest.TestCase):
 
     def test_search_is_reproducible(self):
         """
-        Given the same fixed set of circuits and the same reference, the
-        search gives the same adapted percent (every step uses the same
-        circuits, starting layers and transpiler seed). Each new run samples
-        new random Cliffords (random_clifford is not seeded by the code), so
-        the pool generator is seeded here and the reference is fixed.
+        With the same seed of the experiment the search gives the same
+        adapted percent and the same reference (same pool of circuits,
+        starting layers and transpiler seed); with another seed the pool
+        is different.
         """
-        from unittest import mock
-        from qiskit.quantum_info import random_clifford as real_random_clifford
-        import random as pyrandom
-        import core.benchmark_cp as cp
-
         results = []
-        for _ in range(2):
-            seed(9)
-            rng = pyrandom.Random(5)
-            t = self.make()
-            real = t._getDepthCircuit
-
-            def depth_circuit(method, num_tries, percent, pool=None, seed_transpiler=None):
-                if method == "transpile_slice":
-                    return 0.9, 0.9, 0.0, 0.0
-                return real(method, num_tries, percent, pool=pool, seed_transpiler=seed_transpiler)
-
-            t._getDepthCircuit = depth_circuit
-            with mock.patch.object(cp, "random_clifford",
-                                   lambda n, seed=None: real_random_clifford(n, seed=rng.randrange(2**31))), \
-                    quiet():
-                results.append((t._findPercent("quantity", t.tolerance)[0], t.search_info["iterations"]))
+        for s in (9, 9, 10):
+            t = self.make(seed=s)
+            with quiet():
+                percent, reference, _ = t._findPercent("quantity", t.tolerance)
+            results.append((percent, reference["Gate quantity"], t.search_info["iterations"]))
         self.assertEqual(results[0], results[1])
+        self.assertNotEqual(results[0][1], results[2][1])
 
     def test_search_result_is_consistent(self):
         seed(10)

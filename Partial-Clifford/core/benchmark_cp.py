@@ -1,5 +1,4 @@
 import math
-import random
 #from typing import override
 try:
     from typing import override              # Python >= 3.12
@@ -60,7 +59,7 @@ class BiRBTestCP(BiRBTest):
                  circuits_per_depth=int(1e5), shots_per_circuit=int(1e5),
                  percent=0.5, layer_rounding="floor", reference_tries=5000,
                  calibration_layers=5000, fixed_layout=None, fixed_layout_source=None,
-                 platform="ibm", platform_options=None):
+                 platform="ibm", platform_options=None, seed=None):
 
         """
             Before constructing any layer, we call a function to compute the
@@ -94,11 +93,13 @@ class BiRBTestCP(BiRBTest):
                     from (stored in config.json).
                 platform (str): "ibm" (default) or "qmio".
                 platform_options (dict | None): Platform-specific options.
+                seed (int | None): Seed of the experiment (see BiRBTest);
+                    each percent gets its own random streams from it.
         """
 
         super().__init__(qubits, depths, sim_type, execution_mode, backend_name, account_name,
                          circuits_per_depth, shots_per_circuit,
-                         platform=platform, platform_options=platform_options)
+                         platform=platform, platform_options=platform_options, seed=seed)
 
         self.fixed_layout = None if fixed_layout is None else [int(q) for q in fixed_layout]
         self.fixed_layout_source = fixed_layout_source
@@ -108,6 +109,8 @@ class BiRBTestCP(BiRBTest):
         self.layer_rounding = layer_rounding
 
         self.percent = percent
+        # The random streams depend on the percent: restart them with it
+        self._startRandomStreams()
 
         # Relative tolerance of the binary search: |layer - reference| must be
         # below tolerance * reference.
@@ -211,7 +214,8 @@ class BiRBTestCP(BiRBTest):
 
         # Reference: mu-fraction of the native circuit (transpile the
         # unitary, then take the percent)
-        ref = self._getDepthCircuit("transpile_slice", self.reference_tries, self.percent)
+        ref = self._getDepthCircuit("transpile_slice", self.reference_tries, self.percent,
+                                    seed_transpiler=self.search_seed)
         metrics_reference = {"Gate depth": ref[0], "Gate quantity": ref[1]}
         reference_sem = {"Gate depth": ref[2], "Gate quantity": ref[3]}
         target = metrics_reference[metric_name]
@@ -227,8 +231,8 @@ class BiRBTestCP(BiRBTest):
         # its DAG layers and a random number that fixes the starting layer.
         pool = []
         for _ in range(self.calibration_layers):
-            circuit = random_clifford(self.qubits).to_circuit()
-            pool.append((circuit, list(circuit_to_dag(circuit).layers()), random.random()))
+            circuit = random_clifford(self.qubits, seed=self.rng).to_circuit()
+            pool.append((circuit, list(circuit_to_dag(circuit).layers()), float(self.rng.random())))
 
         evaluations = {}
 
@@ -426,7 +430,7 @@ class BiRBTestCP(BiRBTest):
                 circuits = []
                 for _ in range(min(batch_size, num_tries - start)):
                     qc = QuantumCircuit(self.qubits)
-                    qc.append(random_clifford(self.qubits), range(self.qubits))
+                    qc.append(random_clifford(self.qubits, seed=self.rng), range(self.qubits))
                     circuits.append(qc)
 
                 for tc in pm.run(circuits):
@@ -470,7 +474,7 @@ class BiRBTestCP(BiRBTest):
         the benchmark layers. The layout has to be fixed before computing the
         adapted percent, since the routing overhead depends on it.
         """
-        return [random_clifford(self.qubits).to_circuit() for _ in range(num_circuits)]
+        return [random_clifford(self.qubits, seed=self.rng).to_circuit() for _ in range(num_circuits)]
 
     def _useFixedLayout(self, layout, source=None):
         """
@@ -542,7 +546,7 @@ class BiRBTestCP(BiRBTest):
         else:
             num = min(total, int(np.ceil(total * percent)))
         if u is None:
-            start = random.randint(0, total - num)
+            start = int(self.rng.integers(0, total - num + 1))
         else:
             start = min(total - num, int(u * (total - num + 1)))
         end = start + num
@@ -566,7 +570,7 @@ class BiRBTestCP(BiRBTest):
             depth of a Clifford circuit on `self.n` qubits.
         """
 
-        clifford = random_clifford(self.qubits)
+        clifford = random_clifford(self.qubits, seed=self.rng)
         clifford_circuit = clifford.to_circuit()
 
         if(self.percent == 1.0):
@@ -591,17 +595,21 @@ class BiRBTestCP(BiRBTest):
 
         # 1. Layout first: the two-qubit gate metrics depend on it.
         if self.fixed_layout is not None:
-            self.subset = self._useFixedLayout(self.fixed_layout, self.fixed_layout_source)
+            with self._usingStream("layout"):
+                self.subset = self._useFixedLayout(self.fixed_layout, self.fixed_layout_source)
         else:
-            self.subset = self._selectTranspileLayout(
-                circuits=self._layoutSelectionCircuits())
+            with self._usingStream("layout"):
+                self.subset = self._selectTranspileLayout(
+                    circuits=self._layoutSelectionCircuits())
         console.print(f"[bold green]Selected physical qubits:[/] {self.subset}")
 
         # 2. Adapted percent
         if(self.percent == 1.0):
             self.adapted_percent = 1.0
-            ref_depth, ref_quantity, _, _ = self._getDepthCircuit(
-                "transpile_slice", self.reference_tries, self.percent)
+            with self._usingStream("search"):
+                ref_depth, ref_quantity, _, _ = self._getDepthCircuit(
+                    "transpile_slice", self.reference_tries, self.percent,
+                    seed_transpiler=self.search_seed)
             metrics_reference = {"Gate depth": ref_depth, "Gate quantity": ref_quantity}
             metrics_search = None
 
@@ -613,11 +621,12 @@ class BiRBTestCP(BiRBTest):
             )
             console.print(Align.center(panel))
 
-            (
-                self.adapted_percent,
-                metrics_reference,
-                metrics_search
-            ) = self._findPercent("quantity", self.tolerance)
+            with self._usingStream("search"):
+                (
+                    self.adapted_percent,
+                    metrics_reference,
+                    metrics_search
+                ) = self._findPercent("quantity", self.tolerance)
 
             panel = Panel.fit(
                 f"[bold yellow]ADAPTED PERCENT:[/] [bold magenta]{self.adapted_percent:.3f}[/]",
@@ -642,6 +651,11 @@ class BiRBTestCP(BiRBTest):
             "adapted_percent": self.adapted_percent,
             # Number of DAG layers per portion: ceil(p*d) or floor(p*d)
             "layer_rounding": self.layer_rounding,
+            # Seed of every random choice (the circuits can be regenerated
+            # with it and the same versions of Qiskit and numpy)
+            "seed": self.seed,
+            "seed_source": self.seed_source,
+            "transpiler_seed": self.transpiler_seed,
             "layout": [int(q) for q in self.subset],
             # Calibration used for transpilation (QMIO: file and missing data filled)
             "calibration": self.platform.calibration_info(),

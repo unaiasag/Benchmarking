@@ -187,7 +187,6 @@ class QmioPlatform(Platform):
             raise ValueError(f"QMIO supports simulation_type 'real' or 'fake', got {sim_type!r}")
 
         self.sim_type = sim_type
-        self.runs_prepared_circuits = True
         self.calibrations_path = calibrations_path or os.getenv("QMIO_CALIBRATIONS")
         self.fixed_calibration_file = calibration_file
         self.calibration_file = calibration_file or latest_calibration_file(self.calibrations_path)

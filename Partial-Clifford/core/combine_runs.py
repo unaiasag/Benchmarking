@@ -365,8 +365,8 @@ def load_combined(folder):
 
 def plot(result, folder):
     """
-    Figures of a combined result in its folder: the same three figures as an
-    execution (fit curve, Clifford volume, infidelity per percent), drawn by
+    Figures of a combined result in its folder: the same two figures as an
+    execution (fit curve, infidelity per percent), drawn by
     the same functions of core/experiment.py, plus Batches_<name>.png with the
     mean of every batch at every depth and the fits.
 
@@ -376,7 +376,7 @@ def plot(result, folder):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
-    from core.experiment import plotMultipleBiRBTests, plotEvolutionPercent, plotCliffordVolume
+    from core.experiment import plotMultipleBiRBTests, plotEvolutionPercent
 
     fit = result["fit"]
     percent, values, depths = result["results_saved"][0]
@@ -386,7 +386,6 @@ def plot(result, folder):
     before = set(os.listdir(folder))
     plotMultipleBiRBTests(data, backend, n, None, False, folder=folder)
     plotEvolutionPercent(data, backend, None, n, False, folder=folder)
-    plotCliffordVolume(data, backend, n, None, False, folder=folder)
     plt.close("all")
 
     # Batches: means and SEMs of each batch, common-p fit per batch, official fit

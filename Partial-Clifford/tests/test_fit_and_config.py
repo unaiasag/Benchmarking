@@ -147,12 +147,14 @@ class TestConfig(unittest.TestCase):
         self.assert_rejected({"user": "x"}, {"same_layout_for_all_percents": "yes"}, "true or false")
         self.assert_rejected({"user": "x"}, {"reference_tries": 1}, "greater than 1")
         self.assert_rejected({"user": "x"}, {"layer_rounding": "round"}, "layer_rounding")
-        self.assert_rejected({}, {}, "config.user")
+        self.assert_rejected({"simulation_type": "real"}, {}, "config.user")
+        self.assert_rejected({"simulation_type": "aer"}, {}, "simulation_type")
         self.assert_rejected({"user": "x", "platform": "other"}, {}, "config.platform")
 
     def test_options_are_passed(self):
         import main
-        path = self.write({"platform": "qmio", "qmio_calibrations_path": "/cal", "chunk_size": 7},
+        path = self.write({"platform": "qmio", "simulation_type": "fake",
+                           "qmio_calibrations_path": "/cal", "chunk_size": 7},
                           {"layout": [3, 4], "same_layout_for_all_percents": False,
                            "reference_tries": 11, "calibration_layers": 12})
         with mock.patch.object(main, "prepareExperiment") as prepare, quiet():
